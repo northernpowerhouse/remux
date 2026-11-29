@@ -40,33 +40,118 @@ pub(crate) fn subtitle_codec_matches_profile(
     }
 }
 
+/// Whether `device_profile` declares `codec` in a `subtitle_profiles` entry
+/// (strict `SubtitleCodec` parse on both sides — no raw-string fallback),
+/// restricted to entries using `method` when given, or any method for
+/// `None`.
+pub(crate) fn profile_declares_subtitle_codec(
+    device_profile: Option<&DeviceProfile>,
+    codec: &SubtitleCodec,
+    method: Option<SubtitleDeliveryMethod>,
+) -> bool {
+    device_profile.is_some_and(|dp| {
+        dp.subtitle_profiles
+            .iter()
+            .filter(|p| method.is_none() || p.method == method)
+            .filter_map(|p| {
+                p.format
+                    .as_deref()
+            })
+            .any(|f| {
+                f.parse::<SubtitleCodec>()
+                    .ok()
+                    .as_ref()
+                    == Some(codec)
+            })
+    })
+}
+
 /// Whether `device_profile` embeds `codec` (an `Embed` entry for this exact
-/// codec, strict `SubtitleCodec` parse on both sides — no raw-string
-/// fallback). This is `apply_subtitle_delivery`'s actual embed decision,
-/// pulled out so other code that needs to predict it (e.g. deciding whether
-/// an unsupported-embedded subtitle can be dropped in favor of a matching
+/// codec). This is `apply_subtitle_delivery`'s actual embed decision, pulled
+/// out so other code that needs to predict it (e.g. deciding whether an
+/// unsupported-embedded subtitle can be dropped in favor of a matching
 /// external one) can't drift from what playback will really do.
 pub(crate) fn profile_embeds_subtitle_codec(
     device_profile: Option<&DeviceProfile>,
     codec: &SubtitleCodec,
 ) -> bool {
-    device_profile
-        .map(|dp| {
-            dp.subtitle_profiles
-                .iter()
-                .any(|p| {
-                    p.method == Some(SubtitleDeliveryMethod::Embed)
-                        && p.format
-                            .as_deref()
-                            .and_then(|f| {
-                                f.parse::<SubtitleCodec>()
-                                    .ok()
-                            })
-                            .as_ref()
-                            == Some(codec)
-                })
-        })
-        .unwrap_or(false)
+    profile_declares_subtitle_codec(
+        device_profile,
+        codec,
+        Some(SubtitleDeliveryMethod::Embed),
+    )
+}
+
+/// Whether an embedded subtitle stream with `codec` can actually be
+/// delivered to `device_profile`, given whether on-demand extraction is
+/// feasible for this source right now (`allow_extraction` — only ever true
+/// for a local source). This
+/// is the single source of truth for "is this embedded subtitle usable" —
+/// used to decide whether a burn-in transcode reason is needed
+/// (`subtitle_burn_reason`), whether Strip mode should drop the stream
+/// (`api/playback.rs`'s pre-`resolve_default_streams` filter), and mirrors
+/// what `apply_subtitle_delivery` actually offers. These three call sites
+/// drifted apart before by each reimplementing this check slightly
+/// differently — route them all through here instead.
+///
+/// - Text subtitles: deliverable via Embed, or via External whenever
+///   extraction is feasible (extraction always converts a text codec to
+///   vtt/srt/ass on demand — no profile format match required for that).
+/// - Image subtitles: only PGS has any external delivery path at all (raw
+///   passthrough into an HLS "sup" file; DVD/DVB subtitle bitstreams don't
+///   fit that container and have no conversion path either). So an image
+///   subtitle is deliverable via Embed, or via External only when it's PGS,
+///   extraction is feasible, AND the profile explicitly declares PGS
+///   support for External — there's no OCR/text fallback to rely on
+///   otherwise, so a "some subtitle_profiles entry merely mentions pgs"
+///   check (regardless of method) isn't enough.
+pub(crate) fn subtitle_codec_deliverable(
+    codec: &SubtitleCodec,
+    device_profile: Option<&DeviceProfile>,
+    allow_extraction: bool,
+) -> bool {
+    if profile_embeds_subtitle_codec(device_profile, codec) {
+        return true;
+    }
+    if !allow_extraction {
+        return false;
+    }
+    if codec.is_image() {
+        *codec == SubtitleCodec::Pgs
+            && profile_declares_subtitle_codec(
+                device_profile,
+                codec,
+                Some(SubtitleDeliveryMethod::External),
+            )
+    } else {
+        true
+    }
+}
+
+/// Whether PlaybackInfo keeps `stream` in a source's `media_streams`. Drops
+/// an embedded subtitle that can't be delivered (see
+/// `subtitle_codec_deliverable`) unless it's an image subtitle that Burn mode
+/// can still burn in. The subtitle endpoint numbers add-on externals after
+/// the streams this keeps, so both must use this same rule.
+pub(crate) fn keeps_embedded_subtitle(
+    stream: &MediaStream,
+    device_profile: Option<&DeviceProfile>,
+    allow_extraction: bool,
+    subtitle_mode: EmbeddedSubtitleHandling,
+) -> bool {
+    if !matches!(stream.type_, MediaStreamType::Subtitle) || stream.is_external {
+        return true;
+    }
+    let codec = SubtitleCodec::from_codec_name(
+        stream
+            .codec
+            .as_deref()
+            .unwrap_or_default(),
+    );
+    if subtitle_codec_deliverable(&codec, device_profile, allow_extraction) {
+        return true;
+    }
+    !stream.is_text_subtitle_stream() && subtitle_mode == EmbeddedSubtitleHandling::Burn
 }
 
 impl DeviceProfileExt for DeviceProfile {
@@ -585,11 +670,19 @@ fn condition_satisfied_for_value(
         return true;
     }
     let actual = actual.as_deref();
-    // Jellyfin treats HDR10+ as satisfying HDR10 compatibility constraints.
-    // Keep this rule shared by both Conditions and ApplyConditions.
+    // A range a device doesn't list still plays as the base layer under it:
+    // HDR10+ as HDR10 (as Jellyfin treats it), and Dolby Vision with an
+    // HDR10, HLG or SDR base layer as that layer. Keep this rule shared by
+    // both Conditions and ApplyConditions.
     if property == &ProfileConditionProperty::VideoRangeType
-        && actual.is_some_and(|value| value.eq_ignore_ascii_case("HDR10Plus"))
-        && condition.is_satisfied_opt(Some("HDR10"))
+        && actual
+            .and_then(VideoRangeType::from_jellyfin_name)
+            .is_some_and(|range| {
+                range
+                    .fallbacks()
+                    .iter()
+                    .any(|fallback| condition.is_satisfied_opt(Some(fallback.as_str())))
+            })
     {
         return true;
     }
@@ -640,7 +733,7 @@ fn condition_property_value(
             media_source
                 .media_streams
                 .iter()
-                .filter(|stream| matches!(stream.type_, Some(MediaStreamType::Audio)))
+                .filter(|stream| matches!(stream.type_, MediaStreamType::Audio))
                 .count()
                 .to_string(),
         ),
@@ -648,7 +741,7 @@ fn condition_property_value(
             media_source
                 .media_streams
                 .iter()
-                .filter(|stream| matches!(stream.type_, Some(MediaStreamType::Video)))
+                .filter(|stream| matches!(stream.type_, MediaStreamType::Video))
                 .count()
                 .to_string(),
         ),
@@ -765,7 +858,7 @@ fn failed_condition_reason(
             Some(TranscodeReason::StreamCountExceedsLimit(detail))
         }
         ProfileConditionProperty::Bitrate => {
-            if matches!(stream.type_, Some(MediaStreamType::Audio)) {
+            if matches!(stream.type_, MediaStreamType::Audio) {
                 Some(TranscodeReason::AudioBitrateNotSupported(detail))
             } else {
                 Some(TranscodeReason::VideoBitrateNotSupported(detail))
@@ -790,7 +883,7 @@ fn selected_audio_stream(source: &MediaSourceInfo) -> Option<&MediaStream> {
                 .iter()
                 .find(|stream| {
                     stream.index == index
-                        && matches!(stream.type_, Some(MediaStreamType::Audio))
+                        && matches!(stream.type_, MediaStreamType::Audio)
                 })
         })
         .or_else(|| source.audio_stream())
@@ -804,8 +897,7 @@ fn is_secondary_audio(source: &MediaSourceInfo, stream: &MediaStream) -> Option<
         .media_streams
         .iter()
         .find(|candidate| {
-            matches!(candidate.type_, Some(MediaStreamType::Audio))
-                && !candidate.is_external
+            matches!(candidate.type_, MediaStreamType::Audio) && !candidate.is_external
         })
         .map(|primary| primary.index != stream.index)
 }
@@ -868,7 +960,7 @@ impl ProfileConditionExt for ProfileCondition {
 /// Every field is "higher is better".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaSourceRank {
-    resolution_fit_tier: u8,
+    four_k_fit: FourKFit,
     cached: bool,
     bitrate_plausibility_tier: u8,
     transcode_cost_tier: u8,
@@ -892,6 +984,8 @@ pub struct MediaSourceSortKey {
     cost: u8,
     plausibility_after_cost: u8,
     resolution: u8,
+    /// Ties on resolution go to the source the screen can show as is.
+    native: bool,
     hdr_class: u8,
     release_quality: u8,
     bitrate: i64,
@@ -945,28 +1039,34 @@ impl SourceAssessment {
 }
 
 impl SourceRankingContext<'_> {
-    pub fn assess(&self, source: &MediaSourceInfo) -> SourceAssessment {
+    /// `allow_subtitle_extraction`: whether on-demand subtitle extraction is
+    /// feasible for this source (only ever true for a local one). It decides
+    /// whether an unsupported embedded image subtitle counts as a burn-in
+    /// transcode — it doesn't, if extraction will be used instead.
+    pub fn assess(
+        &self,
+        source: &MediaSourceInfo,
+        allow_subtitle_extraction: bool,
+    ) -> SourceAssessment {
         let reasons = compute_transcode_reasons(
             source,
             self.device_profile,
             self.subtitle_mode,
             self.explicit_subtitle_index,
             self.max_bitrate,
+            allow_subtitle_extraction,
         );
         let mut rank = source.capability_rank(self.device_profile, &reasons);
-        rank.resolution_fit_tier =
-            resolution_fit_tier(source, self.device_profile, self.is_4k_capable);
+        rank.four_k_fit = four_k_fit(source, self.device_profile, self.is_4k_capable);
         SourceAssessment { reasons, rank }
     }
 
-    /// Legacy ranking tuple; use `sort_key` for cache-aware source ordering.
-    pub fn key(&self, source: &MediaSourceInfo) -> (u8, u8, u8, i64, u8, u8, i64, i64) {
-        self.assess(source)
-            .key(self.mode)
-    }
-
-    pub fn sort_key(&self, source: &MediaSourceInfo) -> MediaSourceSortKey {
-        self.assess(source)
+    pub fn sort_key(
+        &self,
+        source: &MediaSourceInfo,
+        allow_subtitle_extraction: bool,
+    ) -> MediaSourceSortKey {
+        self.assess(source, allow_subtitle_extraction)
             .sort_key(self.mode)
     }
 }
@@ -1042,10 +1142,18 @@ impl MediaSourceRank {
             SortMediaSourcesMode::Compatibility => (1, self.bitrate_plausibility_tier),
             _ => (self.bitrate_plausibility_tier, 0),
         };
+        // A screen below 4K scales a 4K source down itself, so it is worth
+        // what a 1080p source is — not less than SD, but no more than 1080p.
+        // Quality mode ranks the pure source quality and ignores the screen.
+        let downscaled = self.four_k_fit == FourKFit::Downscaled
+            && matches!(
+                mode,
+                SortMediaSourcesMode::Best | SortMediaSourcesMode::Compatibility
+            );
         MediaSourceSortKey {
             resolution_fit: match mode {
                 SortMediaSourcesMode::Best | SortMediaSourcesMode::Compatibility => {
-                    self.resolution_fit_tier
+                    u8::from(self.four_k_fit != FourKFit::Unsupported)
                 }
                 _ => 0,
             },
@@ -1053,7 +1161,13 @@ impl MediaSourceRank {
             plausibility_before_cost,
             cost,
             plausibility_after_cost,
-            resolution: self.resolution_tier,
+            resolution: if downscaled {
+                self.resolution_tier
+                    .min(RESOLUTION_TIER_1080P)
+            } else {
+                self.resolution_tier
+            },
+            native: !downscaled,
             hdr_class: self.hdr_class,
             release_quality: self.quality_source_tier,
             bitrate: self.bitrate,
@@ -1127,6 +1241,7 @@ pub fn subtitle_burn_reason(
     device_profile: Option<&DeviceProfile>,
     subtitle_mode: EmbeddedSubtitleHandling,
     explicit_subtitle_index: Option<i64>,
+    allow_extraction: bool,
 ) -> Option<TranscodeReason> {
     if subtitle_mode != EmbeddedSubtitleHandling::Burn {
         return None;
@@ -1135,27 +1250,19 @@ pub fn subtitle_burn_reason(
     let stream = source
         .media_streams
         .iter()
-        .find(|s| {
-            s.index == idx && matches!(s.type_, Some(MediaStreamType::Subtitle))
-        })?;
+        .find(|s| s.index == idx && matches!(s.type_, MediaStreamType::Subtitle))?;
     if stream.is_external || stream.is_text_subtitle_stream() {
         return None;
     }
     let codec = stream
         .codec
         .as_deref()?;
-    let supported = device_profile
-        .map(|dp| {
-            dp.subtitle_profiles
-                .iter()
-                .filter_map(|p| {
-                    p.format
-                        .as_deref()
-                })
-                .any(|f| subtitle_codec_matches_profile(codec, f))
-        })
-        .unwrap_or(false);
-    if supported {
+    // Deliverable (Embed, or External when extraction is feasible) means no
+    // burn-in transcode is actually needed — apply_subtitle_delivery prefers
+    // extraction over burning in even in Burn mode, so a burn-in reason here
+    // would be wrong whenever extraction is what will really happen.
+    let parsed = SubtitleCodec::from_codec_name(codec);
+    if subtitle_codec_deliverable(&parsed, device_profile, allow_extraction) {
         None
     } else {
         Some(TranscodeReason::SubtitleCodecNotSupported(
@@ -1182,6 +1289,7 @@ pub fn compute_transcode_reasons(
     subtitle_mode: EmbeddedSubtitleHandling,
     explicit_subtitle_index: Option<i64>,
     max_bitrate: Option<i64>,
+    allow_subtitle_extraction: bool,
 ) -> TranscodeReasons {
     let mut reasons = device_profile
         .map(|profile| profile.check_direct_play(source))
@@ -1203,20 +1311,21 @@ pub fn compute_transcode_reasons(
         device_profile,
         subtitle_mode,
         explicit_subtitle_index,
+        allow_subtitle_extraction,
     ) {
         reasons.insert(reason);
     }
     reasons
 }
 
-/// Jellyfin's own three-way playback decision, derived from the same cost
-/// tiering used for ranking: tier 4 (no reasons) is Direct Play, tier 3
-/// (remux only — video and audio both copied) is Direct Stream, anything
-/// below that (an actual audio or video re-encode) is Transcode.
+/// The three-way playback decision as Jellyfin names it, derived from the
+/// same cost tiering used for ranking: tier 4 (no reasons) is Direct Play,
+/// tiers 3 and 2 (the video is copied, with only the container or the audio
+/// changed) are Direct Stream, and only a video re-encode is Transcode.
 pub fn playback_decision_label(reasons: &TranscodeReasons) -> &'static str {
     match transcode_cost_tier(reasons) {
         4 => "Direct Play",
-        3 => "Direct Stream",
+        2 | 3 => "Direct Stream",
         _ => "Transcode",
     }
 }
@@ -1310,13 +1419,31 @@ fn explicit_4k_resolution_support(
     }
 }
 
-fn resolution_fit_tier(
+/// `resolution_tier` of a 1080p source.
+const RESOLUTION_TIER_1080P: u8 = 3;
+
+/// How a 4K source relates to what the device can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FourKFit {
+    /// Not a 4K source (or no video stream).
+    NotFourK,
+    /// The device is known to handle 4K.
+    Native,
+    /// Nothing rules 4K out, so the device decodes it and scales it down to
+    /// its screen. Direct play still works; codec and bitrate limits are
+    /// handled by the transcode reasons and the bitrate ceiling.
+    Downscaled,
+    /// The profile's own width/height ceiling is below this source.
+    Unsupported,
+}
+
+fn four_k_fit(
     source: &MediaSourceInfo,
     profile: Option<&DeviceProfile>,
     is_4k_capable: bool,
-) -> u8 {
+) -> FourKFit {
     let Some(video) = primary_video_stream(source) else {
-        return 1;
+        return FourKFit::NotFourK;
     };
     let long_side = video
         .width
@@ -1327,21 +1454,23 @@ fn resolution_fit_tier(
                 .unwrap_or(0),
         );
     if long_side < 3200 {
-        return 1;
+        return FourKFit::NotFourK;
     }
-    // Until 4K is supported by explicit dimensions or observed playback,
-    // prefer a known smaller source even if the 4K source is cached.
-    let capable = profile
+    match profile
         .and_then(|profile| explicit_4k_resolution_support(profile, source, video))
-        .unwrap_or(is_4k_capable);
-    u8::from(capable)
+    {
+        Some(false) => FourKFit::Unsupported,
+        Some(true) => FourKFit::Native,
+        None if is_4k_capable => FourKFit::Native,
+        None => FourKFit::Downscaled,
+    }
 }
 
 fn primary_video_stream(source: &MediaSourceInfo) -> Option<&MediaStream> {
     source
         .media_streams
         .iter()
-        .find(|s| matches!(s.type_, Some(MediaStreamType::Video)))
+        .find(|s| matches!(s.type_, MediaStreamType::Video))
 }
 
 fn hdr_tier(stream: Option<&MediaStream>) -> u8 {
@@ -1349,7 +1478,11 @@ fn hdr_tier(stream: Option<&MediaStream>) -> u8 {
         s.video_range_type
             .as_ref()
     }) {
-        Some(VideoRangeType::Dovi) | Some(VideoRangeType::DoviWithHdr10) => 5,
+        Some(VideoRangeType::Dovi)
+        | Some(VideoRangeType::DoviWithHdr10)
+        | Some(VideoRangeType::DoviWithEl)
+        | Some(VideoRangeType::DoviWithHdr10Plus)
+        | Some(VideoRangeType::DoviWithElHdr10Plus) => 5,
         Some(VideoRangeType::Hdr10Plus) => 4,
         Some(VideoRangeType::Hdr10) => 3,
         Some(VideoRangeType::Hlg) | Some(VideoRangeType::DoviWithHlg) => 2,
@@ -1410,6 +1543,20 @@ fn source_stream_info(source: &MediaSourceInfo) -> Option<crate::stream::StreamI
                 .as_ref()
         })
         .and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
+/// Below this a stream tagged HDR is squeezed too hard for the tag to be worth
+/// anything: the typical SDR 1080p release already has more (about 8 Mbps), and
+/// a 4 Mbps "HDR10" downscale of a 4K master looks worse than it. Such a stream
+/// gets no head start on `hdr_class`; it still plays and still ranks by the
+/// rest. 10 Mbps leaves out about a third of HDR 1080p and one in twelve HDR 4K
+/// releases in a real library. An unknown bitrate stays neutral.
+const MIN_HDR_BITRATE: i64 = 10_000_000;
+
+fn hdr_is_fed(bitrate: Option<i64>) -> bool {
+    bitrate
+        .filter(|bps| *bps > 0)
+        .is_none_or(|bps| bps >= MIN_HDR_BITRATE)
 }
 
 /// Only demote extreme bitrate/resolution mismatches. One bit per four pixels
@@ -1477,7 +1624,7 @@ impl MediaSourceCapabilityExt for MediaSourceInfo {
         } else if long_side >= 2300 {
             4 // 1440p
         } else if long_side >= 1600 {
-            3 // 1080p
+            RESOLUTION_TIER_1080P
         } else if long_side >= 1100 {
             2
         } else if long_side > 0 {
@@ -1488,10 +1635,24 @@ impl MediaSourceCapabilityExt for MediaSourceInfo {
         // An absent video-range tag is not evidence of quality below SDR.
         // Treat it as the SDR baseline for ordering, without claiming the
         // source was actually probed as SDR.
-        let hdr_tier = hdr_tier(video).max(1);
+        let known_bit_depth = video.and_then(|s| {
+            s.bit_depth
+                .or_else(|| {
+                    s.pixel_format
+                        .as_deref()
+                        .and_then(crate::playback::probe::bit_depth_from_pix_fmt)
+                })
+        });
+        // HDR10, HLG and Dolby Vision are 10-bit or deeper. An 8-bit stream
+        // tagged with one (bad remote probe data) is SDR, or it outranks
+        // every genuine SDR source on `hdr_class`.
+        let hdr_tier = match known_bit_depth {
+            Some(depth) if depth < 10 => 1,
+            _ => hdr_tier(video).max(1),
+        };
 
         MediaSourceRank {
-            resolution_fit_tier: resolution_fit_tier(self, profile, false),
+            four_k_fit: four_k_fit(self, profile, false),
             cached: stream_info
                 .as_ref()
                 .and_then(|info| info.service_cached)
@@ -1501,7 +1662,11 @@ impl MediaSourceCapabilityExt for MediaSourceInfo {
             resolution_tier: raw_resolution_tier,
             // HDR vs SDR matters; Dolby Vision vs HDR10 only breaks otherwise
             // equal ranks after release quality, bitrate, bit depth and audio.
-            hdr_class: if hdr_tier > 1 { 2 } else { 1 },
+            hdr_class: if hdr_tier > 1 && hdr_is_fed(self.bitrate) {
+                2
+            } else {
+                1
+            },
             hdr_tier,
             // A missing BitDepth is common for remote (RemuxDB-sourced)
             // probe data that never explicitly set it — fall back to
@@ -1511,18 +1676,7 @@ impl MediaSourceCapabilityExt for MediaSourceInfo {
             // baseline — that "unknown" default must never outrank a
             // genuinely-known higher bit depth, but also must not make an
             // unknown stream look worse than an ordinary 8-bit one.
-            bit_depth: video
-                .and_then(|s| {
-                    s.bit_depth
-                        .or_else(|| {
-                            s.pixel_format
-                                .as_deref()
-                                .and_then(
-                                    crate::playback::probe::bit_depth_from_pix_fmt,
-                                )
-                        })
-                })
-                .unwrap_or(8),
+            bit_depth: known_bit_depth.unwrap_or(8),
             quality_source_tier: crate::db::detect_source_quality_weight(
                 stream_info.as_ref(),
             ),
@@ -1540,10 +1694,11 @@ impl MediaSourceCapabilityExt for MediaSourceInfo {
 #[cfg(test)]
 mod tests {
     use super::{
-        CodecProfileExt, DeviceProfileExt, MediaSourceCapabilityExt, MediaSourceRank,
-        MediaSourceSortKey, SourceRankingContext, explicit_4k_resolution_support,
-        failed_condition_reason, playback_decision_label, primary_video_stream,
-        resolution_fit_tier, subtitle_burn_reason, transcode_cost_tier,
+        CodecProfileExt, DeviceProfileExt, FourKFit, MediaSourceCapabilityExt,
+        MediaSourceRank, MediaSourceSortKey, SourceRankingContext, SubtitleCodec,
+        explicit_4k_resolution_support, failed_condition_reason, four_k_fit,
+        keeps_embedded_subtitle, subtitle_burn_reason, subtitle_codec_deliverable,
+        transcode_cost_tier,
     };
     use remux_sdks::remux::{
         AudioCodec, CodecProfile, CodecProfileType, DeviceProfile, DirectPlayProfile,
@@ -1570,9 +1725,9 @@ mod tests {
         );
     }
 
-    /// A codec profile without dimensions says nothing about 4K playback.
+    /// A codec profile without dimensions neither proves nor rules out 4K.
     #[test]
-    fn codec_profile_without_resolution_ceiling_does_not_prove_4k() {
+    fn codec_profile_without_resolution_ceiling_is_downscaled() {
         let profile = DeviceProfile {
             codec_profiles: vec![CodecProfile {
                 type_: Some(CodecProfileType::Video),
@@ -1591,11 +1746,14 @@ mod tests {
         video.height = Some(2160);
         video.codec = Some("hevc".to_string());
         let source = source_with(video, audio_stream("aac", 2), true);
-        assert_eq!(resolution_fit_tier(&source, Some(&profile), false), 0);
+        assert_eq!(
+            four_k_fit(&source, Some(&profile), false),
+            FourKFit::Downscaled
+        );
     }
 
     #[test]
-    fn codec_video_level_does_not_prove_4k() {
+    fn codec_video_level_is_downscaled() {
         let profile = DeviceProfile {
             codec_profiles: vec![CodecProfile {
                 type_: Some(CodecProfileType::Video),
@@ -1614,7 +1772,10 @@ mod tests {
         video.height = Some(2160);
         video.codec = Some("hevc".to_string());
         let source = source_with(video, audio_stream("aac", 2), true);
-        assert_eq!(resolution_fit_tier(&source, Some(&profile), false), 0);
+        assert_eq!(
+            four_k_fit(&source, Some(&profile), false),
+            FourKFit::Downscaled
+        );
     }
 
     #[test]
@@ -1645,7 +1806,10 @@ mod tests {
         video.height = Some(2160);
         video.codec = Some("hevc".to_string());
         let source = source_with(video, audio_stream("aac", 2), true);
-        assert_eq!(resolution_fit_tier(&source, Some(&profile), true), 0);
+        assert_eq!(
+            four_k_fit(&source, Some(&profile), true),
+            FourKFit::Unsupported
+        );
     }
 
     #[test]
@@ -1676,11 +1840,77 @@ mod tests {
         video.height = Some(2160);
         video.codec = Some("hevc".to_string());
         let source = source_with(video, audio_stream("aac", 2), true);
-        assert_eq!(resolution_fit_tier(&source, Some(&profile), false), 1);
+        assert_eq!(four_k_fit(&source, Some(&profile), false), FourKFit::Native);
         assert_eq!(
             explicit_4k_resolution_support(&profile, &source, &source.media_streams[0]),
             Some(true)
         );
+    }
+
+    fn hevc_resolution_ceiling(width: &str, height: &str) -> DeviceProfile {
+        let at_most =
+            |property: ProfileConditionProperty, value: &str| ProfileCondition {
+                condition: Some(ProfileConditionType::LessThanEqual),
+                property: Some(property),
+                value: Some(value.to_string()),
+                is_required: Some(true),
+            };
+        DeviceProfile {
+            codec_profiles: vec![CodecProfile {
+                type_: Some(CodecProfileType::Video),
+                codec: Some(vec!["hevc".to_string()]),
+                conditions: vec![
+                    at_most(ProfileConditionProperty::Width, width),
+                    at_most(ProfileConditionProperty::Height, height),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A device's stored 4K value (unknown, supported, or not) counts only
+    /// where the profile states no resolution limit of its own.
+    #[test]
+    fn stored_4k_value_yields_to_an_explicit_profile() {
+        let silent = DeviceProfile::default();
+        let hd_ceiling = hevc_resolution_ceiling("1920", "1080");
+        let uhd_ceiling = hevc_resolution_ceiling("3840", "2160");
+        let mut video = video_stream(3840, Some(VideoRangeType::Sdr));
+        video.height = Some(2160);
+        video.codec = Some("hevc".to_string());
+        let source = source_with(video, audio_stream("aac", 2), true);
+
+        // (stored value, fit when the profile states no ceiling)
+        let cases = [
+            (None, FourKFit::Downscaled),
+            (Some(true), FourKFit::Native),
+            (Some(false), FourKFit::Downscaled),
+        ];
+        for (stored, without_ceiling) in cases {
+            // As the callers pass the session device's `is_4k_capable`.
+            let is_4k_capable = stored == Some(true);
+            assert_eq!(
+                four_k_fit(&source, Some(&silent), is_4k_capable),
+                without_ceiling,
+                "{stored:?}, no ceiling"
+            );
+            assert_eq!(
+                four_k_fit(&source, None, is_4k_capable),
+                without_ceiling,
+                "{stored:?}, no profile"
+            );
+            assert_eq!(
+                four_k_fit(&source, Some(&hd_ceiling), is_4k_capable),
+                FourKFit::Unsupported,
+                "{stored:?}, 1080p ceiling"
+            );
+            assert_eq!(
+                four_k_fit(&source, Some(&uhd_ceiling), is_4k_capable),
+                FourKFit::Native,
+                "{stored:?}, 4K ceiling"
+            );
+        }
     }
 
     #[test]
@@ -1704,19 +1934,19 @@ mod tests {
             media_streams: vec![
                 MediaStream {
                     codec: Some("h264".to_string()),
-                    type_: Some(MediaStreamType::Video),
+                    type_: MediaStreamType::Video,
                     index: 0,
                     ..Default::default()
                 },
                 MediaStream {
                     codec: Some("aac".to_string()),
-                    type_: Some(MediaStreamType::Audio),
+                    type_: MediaStreamType::Audio,
                     index: 1,
                     ..Default::default()
                 },
                 MediaStream {
                     codec: Some("hdmv_pgs_subtitle".to_string()),
-                    type_: Some(MediaStreamType::Subtitle),
+                    type_: MediaStreamType::Subtitle,
                     index: 2,
                     ..Default::default()
                 },
@@ -1755,19 +1985,19 @@ mod tests {
             media_streams: vec![
                 MediaStream {
                     codec: Some("h264".to_string()),
-                    type_: Some(MediaStreamType::Video),
+                    type_: MediaStreamType::Video,
                     index: 0,
                     ..Default::default()
                 },
                 MediaStream {
                     codec: Some("aac".to_string()),
-                    type_: Some(MediaStreamType::Audio),
+                    type_: MediaStreamType::Audio,
                     index: 1,
                     ..Default::default()
                 },
                 MediaStream {
                     codec: Some("hdmv_pgs_subtitle".to_string()),
-                    type_: Some(MediaStreamType::Subtitle),
+                    type_: MediaStreamType::Subtitle,
                     index: 2,
                     ..Default::default()
                 },
@@ -1815,14 +2045,14 @@ mod tests {
             media_streams: vec![
                 MediaStream {
                     codec: Some("h264".to_string()),
-                    type_: Some(MediaStreamType::Video),
+                    type_: MediaStreamType::Video,
                     index: 0,
                     profile: Some(profile.to_string()),
                     ..Default::default()
                 },
                 MediaStream {
                     codec: Some("aac".to_string()),
-                    type_: Some(MediaStreamType::Audio),
+                    type_: MediaStreamType::Audio,
                     index: 1,
                     ..Default::default()
                 },
@@ -1909,7 +2139,7 @@ mod tests {
         let video = source
             .media_streams
             .iter_mut()
-            .find(|stream| matches!(stream.type_, Some(MediaStreamType::Video)))
+            .find(|stream| matches!(stream.type_, MediaStreamType::Video))
             .expect("video stream");
         video.width = Some(width);
         video.ref_frames = ref_frames;
@@ -2004,7 +2234,7 @@ mod tests {
             .media_streams
             .push(MediaStream {
                 codec: Some("aac".to_string()),
-                type_: Some(MediaStreamType::Audio),
+                type_: MediaStreamType::Audio,
                 index: 2,
                 ..Default::default()
             });
@@ -2043,7 +2273,7 @@ mod tests {
         let source = MediaSourceInfo {
             media_streams: vec![MediaStream {
                 codec: Some("hevc".to_string()),
-                type_: Some(MediaStreamType::Video),
+                type_: MediaStreamType::Video,
                 video_range_type: Some(VideoRangeType::Hdr10Plus),
                 ..Default::default()
             }],
@@ -2070,11 +2300,11 @@ mod tests {
     #[test]
     fn failed_conditions_map_to_precise_transcode_reasons() {
         let video = MediaStream {
-            type_: Some(MediaStreamType::Video),
+            type_: MediaStreamType::Video,
             ..Default::default()
         };
         let audio = MediaStream {
-            type_: Some(MediaStreamType::Audio),
+            type_: MediaStreamType::Audio,
             ..Default::default()
         };
         let cases = [
@@ -2225,7 +2455,7 @@ mod tests {
             .media_streams
             .push(MediaStream {
                 codec: Some("aac".to_string()),
-                type_: Some(MediaStreamType::Audio),
+                type_: MediaStreamType::Audio,
                 index: 2,
                 ..Default::default()
             });
@@ -2270,7 +2500,7 @@ mod tests {
             .media_streams
             .push(MediaStream {
                 codec: Some("aac".to_string()),
-                type_: Some(MediaStreamType::Audio),
+                type_: MediaStreamType::Audio,
                 index: 2,
                 ..Default::default()
             });
@@ -2315,14 +2545,14 @@ mod tests {
             media_streams: vec![
                 MediaStream {
                     codec: Some("h264".to_string()),
-                    type_: Some(MediaStreamType::Video),
+                    type_: MediaStreamType::Video,
                     index: 0,
                     profile: Some("High".to_string()),
                     ..Default::default()
                 },
                 MediaStream {
                     codec: Some("aac".to_string()),
-                    type_: Some(MediaStreamType::Audio),
+                    type_: MediaStreamType::Audio,
                     index: 1,
                     channels: Some(6),
                     ..Default::default()
@@ -2371,7 +2601,7 @@ mod tests {
             media_streams: vec![MediaStream {
                 codec: Some("hevc".to_string()),
                 codec_tag: tag.map(str::to_string),
-                type_: Some(MediaStreamType::Video),
+                type_: MediaStreamType::Video,
                 index: 0,
                 ..Default::default()
             }],
@@ -2482,7 +2712,7 @@ mod tests {
         video_range_type: Option<VideoRangeType>,
     ) -> MediaStream {
         MediaStream {
-            type_: Some(MediaStreamType::Video),
+            type_: MediaStreamType::Video,
             index: 0,
             width: Some(width),
             video_range_type,
@@ -2492,7 +2722,7 @@ mod tests {
 
     fn audio_stream(codec: &str, channels: i64) -> MediaStream {
         MediaStream {
-            type_: Some(MediaStreamType::Audio),
+            type_: MediaStreamType::Audio,
             index: 1,
             codec: Some(codec.to_string()),
             channels: Some(channels),
@@ -2716,6 +2946,69 @@ mod tests {
     }
 
     #[test]
+    fn dolby_vision_plays_as_its_base_layer_where_only_that_is_listed() {
+        let condition = |value: &str| ProfileCondition {
+            condition: Some(ProfileConditionType::EqualsAny),
+            property: Some(ProfileConditionProperty::VideoRangeType),
+            value: Some(value.to_string()),
+            is_required: Some(false),
+        };
+        let satisfied = |listed: &str, actual: VideoRangeType| {
+            super::condition_satisfied_for_value(
+                &condition(listed),
+                &ProfileConditionProperty::VideoRangeType,
+                &super::ConditionValue::Known(
+                    actual
+                        .as_str()
+                        .to_string(),
+                ),
+            )
+        };
+        assert!(satisfied("SDR|HDR10", VideoRangeType::DoviWithHdr10));
+        assert!(satisfied("SDR|HDR10", VideoRangeType::DoviWithEl));
+        assert!(satisfied("SDR|HDR10", VideoRangeType::DoviWithHdr10Plus));
+        assert!(satisfied("SDR|HLG", VideoRangeType::DoviWithHlg));
+        assert!(satisfied("SDR", VideoRangeType::DoviWithSdr));
+        assert!(satisfied("SDR|HDR10", VideoRangeType::Hdr10Plus));
+        assert!(!satisfied("SDR|HDR10", VideoRangeType::Dovi));
+        assert!(!satisfied("SDR", VideoRangeType::DoviWithHdr10));
+    }
+
+    #[test]
+    fn only_a_video_reencode_is_labelled_transcode() {
+        let label = |reason: Option<TranscodeReason>| {
+            let mut reasons = TranscodeReasons::default();
+            if let Some(reason) = reason {
+                reasons.insert(reason);
+            }
+            super::playback_decision_label(&reasons)
+        };
+        assert_eq!(label(None), "Direct Play");
+        assert_eq!(
+            label(Some(TranscodeReason::ContainerNotSupported(
+                "test".to_string()
+            ))),
+            "Direct Stream"
+        );
+        assert_eq!(
+            label(Some(TranscodeReason::AudioCodecNotSupported(
+                "test".to_string()
+            ))),
+            "Direct Stream"
+        );
+        assert_eq!(
+            label(Some(TranscodeReason::VideoCodecNotSupported(
+                "test".to_string()
+            ))),
+            "Transcode"
+        );
+        assert_eq!(
+            label(Some(TranscodeReason::ContainerBitrateExceedsLimit)),
+            "Transcode"
+        );
+    }
+
+    #[test]
     fn direct_play_profile_selection_prefers_cheaper_work_over_fewer_reasons() {
         let profile = DeviceProfile {
             direct_play_profiles: vec![
@@ -2769,7 +3062,10 @@ mod tests {
             explicit_subtitle_index: None,
             max_bitrate: None,
         };
-        assert!(ranking.sort_key(&source_4k) > ranking.sort_key(&source_1080p));
+        assert!(
+            ranking.sort_key(&source_4k, false)
+                > ranking.sort_key(&source_1080p, false)
+        );
     }
 
     #[test]
@@ -2795,6 +3091,67 @@ mod tests {
                     .capability_rank(Some(&profile), &source_4k.transcoding_reasons)
             )
         );
+    }
+
+    #[test]
+    fn a_4k_source_the_device_scales_down_ranks_between_1080p_and_lower() {
+        // No numeric ceiling anywhere: the device decodes 4K and scales it.
+        let profile = DeviceProfile::default();
+        let rank = |width| {
+            let source = source_with(
+                video_stream(width, Some(VideoRangeType::Sdr)),
+                audio_stream("aac", 2),
+                true,
+            );
+            best(source.capability_rank(Some(&profile), &source.transcoding_reasons))
+        };
+
+        assert!(rank(1920) > rank(3840), "real 1080p wins the tie");
+        assert!(rank(3840) > rank(1280), "4K beats 720p");
+        assert!(rank(1280) > rank(720), "720p beats SD");
+        assert!(rank(3840) > rank(640), "4K beats SD");
+    }
+
+    #[test]
+    fn a_4k_source_above_the_profiles_ceiling_stays_last() {
+        let profile = DeviceProfile {
+            codec_profiles: vec![CodecProfile {
+                type_: Some(CodecProfileType::Video),
+                conditions: vec![ProfileCondition {
+                    condition: Some(ProfileConditionType::LessThanEqual),
+                    property: Some(ProfileConditionProperty::Width),
+                    value: Some("1920".to_string()),
+                    is_required: Some(true),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rank = |width| {
+            let source = source_with(
+                video_stream(width, Some(VideoRangeType::Sdr)),
+                audio_stream("aac", 2),
+                true,
+            );
+            best(source.capability_rank(Some(&profile), &source.transcoding_reasons))
+        };
+
+        assert!(rank(640) > rank(3840));
+    }
+
+    #[test]
+    fn quality_mode_still_prefers_4k() {
+        let profile = DeviceProfile::default();
+        let rank = |width| {
+            let source = source_with(
+                video_stream(width, Some(VideoRangeType::Sdr)),
+                audio_stream("aac", 2),
+                true,
+            );
+            quality(source.capability_rank(Some(&profile), &source.transcoding_reasons))
+        };
+
+        assert!(rank(3840) > rank(1920));
     }
 
     #[test]
@@ -2919,6 +3276,34 @@ mod tests {
     }
 
     #[test]
+    fn hdr_only_leads_when_it_has_the_bitrate_to_back_it() {
+        let ranked = |range: VideoRangeType, bitrate: Option<i64>| {
+            let mut source = source_with(
+                video_stream(1920, Some(range)),
+                audio_stream("aac", 2),
+                true,
+            );
+            source.bitrate = bitrate;
+            source.capability_rank(None, &source.transcoding_reasons)
+        };
+        let sdr_remux = ranked(VideoRangeType::Sdr, Some(36_000_000));
+        let thin_hdr = ranked(VideoRangeType::Hdr10, Some(4_292_766));
+        let fed_hdr = ranked(VideoRangeType::Hdr10, Some(12_000_000));
+        let unknown_hdr = ranked(VideoRangeType::Hdr10, None);
+
+        assert_eq!(thin_hdr.hdr_class, 1);
+        assert_eq!(fed_hdr.hdr_class, 2);
+        assert_eq!(unknown_hdr.hdr_class, 2);
+        assert_eq!(ranked(VideoRangeType::Hdr10, Some(10_000_000)).hdr_class, 2);
+        assert_eq!(ranked(VideoRangeType::Hdr10, Some(9_999_999)).hdr_class, 1);
+        // The thin HDR no longer beats a well-fed SDR release...
+        assert!(best(sdr_remux) > best(thin_hdr));
+        assert!(quality(sdr_remux) > quality(thin_hdr));
+        // ...while HDR with a real bitrate still does.
+        assert!(best(fed_hdr) > best(sdr_remux));
+    }
+
+    #[test]
     fn bitrate_plausibility_uses_pixel_count_and_ignores_unknowns() {
         let mut video_4k = video_stream(3840, Some(VideoRangeType::Hdr10));
         video_4k.height = Some(2160);
@@ -2999,7 +3384,7 @@ mod tests {
             explicit_subtitle_index: None,
             max_bitrate: profile.max_streaming_bitrate,
         }
-        .assess(&source);
+        .assess(&source, false);
 
         assert!(
             assessment
@@ -3039,7 +3424,7 @@ mod tests {
             explicit_subtitle_index: None,
             max_bitrate: None,
         }
-        .assess(&source);
+        .assess(&source, false);
 
         assert!(
             !assessment
@@ -3047,6 +3432,24 @@ mod tests {
                 .contains(&TranscodeReason::ContainerBitrateExceedsLimit)
         );
         assert_eq!(assessment.playback_label(), "Direct Play");
+    }
+
+    #[test]
+    fn hdr_tag_on_an_8_bit_stream_ranks_as_sdr() {
+        let rank_for = |range: VideoRangeType, bit_depth: Option<i64>| {
+            let mut video = video_stream(1920, Some(range));
+            video.bit_depth = bit_depth;
+            compat(
+                source_with(video, audio_stream("aac", 2), true)
+                    .capability_rank(None, &TranscodeReasons::default()),
+            )
+        };
+        let sdr = rank_for(VideoRangeType::Sdr, Some(8));
+        assert_eq!(rank_for(VideoRangeType::Hdr10, Some(8)), sdr);
+        assert_eq!(rank_for(VideoRangeType::Dovi, Some(8)), sdr);
+        assert!(rank_for(VideoRangeType::Hdr10, Some(10)) > sdr);
+        // Unknown depth keeps the tag: nothing contradicts it.
+        assert!(rank_for(VideoRangeType::Hdr10, None) > sdr);
     }
 
     #[test]
@@ -3119,7 +3522,7 @@ mod tests {
         MediaSourceInfo {
             default_subtitle_stream_index: Some(index),
             media_streams: vec![MediaStream {
-                type_: Some(MediaStreamType::Subtitle),
+                type_: MediaStreamType::Subtitle,
                 index,
                 codec: Some(codec.to_string()),
                 is_external,
@@ -3132,18 +3535,26 @@ mod tests {
     #[test]
     fn subtitle_burn_reason_only_fires_in_burn_mode() {
         let source = source_with_subtitle("pgssub", false, 0);
-        for mode in [
-            EmbeddedSubtitleHandling::Strip,
-            EmbeddedSubtitleHandling::Extract,
-        ] {
-            assert!(
-                subtitle_burn_reason(&source, None, mode, None).is_none(),
-                "{mode:?} must never force a transcode for subtitles"
-            );
-        }
         assert!(
-            subtitle_burn_reason(&source, None, EmbeddedSubtitleHandling::Burn, None)
-                .is_some()
+            subtitle_burn_reason(
+                &source,
+                None,
+                EmbeddedSubtitleHandling::Strip,
+                None,
+                false
+            )
+            .is_none(),
+            "Strip must never force a transcode for subtitles"
+        );
+        assert!(
+            subtitle_burn_reason(
+                &source,
+                None,
+                EmbeddedSubtitleHandling::Burn,
+                None,
+                false
+            )
+            .is_some()
         );
     }
 
@@ -3151,8 +3562,14 @@ mod tests {
     fn subtitle_burn_reason_ignores_text_and_external_subtitles() {
         let text = source_with_subtitle("subrip", false, 0);
         assert!(
-            subtitle_burn_reason(&text, None, EmbeddedSubtitleHandling::Burn, None)
-                .is_none(),
+            subtitle_burn_reason(
+                &text,
+                None,
+                EmbeddedSubtitleHandling::Burn,
+                None,
+                false
+            )
+            .is_none(),
             "a text subtitle never needs burning in"
         );
 
@@ -3162,11 +3579,70 @@ mod tests {
                 &external_image,
                 None,
                 EmbeddedSubtitleHandling::Burn,
-                None
+                None,
+                false
             )
             .is_none(),
             "an external subtitle is delivered separately, never burned in"
         );
+    }
+
+    #[test]
+    fn keeps_embedded_subtitle_drops_text_subs_on_remote_sources_without_extraction() {
+        let srt = MediaStream {
+            index: 2,
+            type_: MediaStreamType::Subtitle,
+            codec: Some("subrip".to_string()),
+            ..Default::default()
+        };
+        assert!(!keeps_embedded_subtitle(
+            &srt,
+            None,
+            false,
+            EmbeddedSubtitleHandling::Burn
+        ));
+        assert!(keeps_embedded_subtitle(
+            &srt,
+            None,
+            true,
+            EmbeddedSubtitleHandling::Burn
+        ));
+    }
+
+    #[test]
+    fn keeps_embedded_subtitle_needs_external_pgs_to_deliver_pgs() {
+        // A profile mentioning PGS with a non-External method can't take a
+        // `.sup` file: Burn keeps the track to burn it in, Strip drops it.
+        let pgs = MediaStream {
+            index: 2,
+            type_: MediaStreamType::Subtitle,
+            codec: Some("pgssub".to_string()),
+            ..Default::default()
+        };
+        let profile = DeviceProfile {
+            subtitle_profiles: vec![SubtitleProfile {
+                format: Some("pgssub".to_string()),
+                method: Some(SubtitleDeliveryMethod::Hls),
+            }],
+            ..Default::default()
+        };
+        assert!(!subtitle_codec_deliverable(
+            &SubtitleCodec::Pgs,
+            Some(&profile),
+            true
+        ));
+        assert!(keeps_embedded_subtitle(
+            &pgs,
+            Some(&profile),
+            true,
+            EmbeddedSubtitleHandling::Burn
+        ));
+        assert!(!keeps_embedded_subtitle(
+            &pgs,
+            Some(&profile),
+            true,
+            EmbeddedSubtitleHandling::Strip
+        ));
     }
 
     #[test]
@@ -3184,10 +3660,56 @@ mod tests {
                 &source,
                 Some(&profile),
                 EmbeddedSubtitleHandling::Burn,
-                None
+                None,
+                false
             )
             .is_none(),
-            "a profile that lists the image format at all needs no burn-in"
+            "a profile that embeds the image format needs no burn-in"
+        );
+    }
+
+    #[test]
+    fn subtitle_burn_reason_accounts_for_extraction_feasibility_not_just_format_match()
+    {
+        // Regression test: a profile declaring PGS support via External
+        // (not Embed) means apply_subtitle_delivery will actually extract
+        // it instead of burning it in -- but only when extraction is
+        // feasible. Checking "does any subtitle_profiles entry mention this
+        // format" without looking at the method or at feasibility produces
+        // the wrong answer in both directions.
+        let source = source_with_subtitle("pgssub", false, 0);
+        let profile = DeviceProfile {
+            subtitle_profiles: vec![SubtitleProfile {
+                format: Some("pgssub".to_string()),
+                method: Some(SubtitleDeliveryMethod::External),
+            }],
+            ..Default::default()
+        };
+        assert!(
+            subtitle_burn_reason(
+                &source,
+                Some(&profile),
+                EmbeddedSubtitleHandling::Burn,
+                None,
+                true
+            )
+            .is_none(),
+            "extraction is feasible and the client can consume the result \
+             externally -- no burn-in needed, it'll be extracted instead"
+        );
+        assert!(
+            subtitle_burn_reason(
+                &source,
+                Some(&profile),
+                EmbeddedSubtitleHandling::Burn,
+                None,
+                false
+            )
+            .is_some(),
+            "extraction is infeasible (e.g. remote source, setting off) -- \
+             the profile only supports External, which won't happen, so \
+             this must still burn in rather than silently direct-playing \
+             an undeliverable subtitle"
         );
     }
 
@@ -3197,7 +3719,7 @@ mod tests {
         source
             .media_streams
             .push(MediaStream {
-                type_: Some(MediaStreamType::Subtitle),
+                type_: MediaStreamType::Subtitle,
                 index: 1,
                 codec: Some("pgssub".to_string()),
                 ..Default::default()
@@ -3209,7 +3731,8 @@ mod tests {
                 &source,
                 None,
                 EmbeddedSubtitleHandling::Burn,
-                Some(1)
+                Some(1),
+                false
             )
             .is_some()
         );
@@ -3492,7 +4015,7 @@ mod tests {
                     None,
                     None,
                 );
-                let assessment = ranking.assess(&source);
+                let assessment = ranking.assess(&source, false);
                 (fixture.filename, fixture.name, source, assessment)
             })
             .collect();
@@ -3547,7 +4070,7 @@ mod tests {
             let video = source
                 .media_streams
                 .iter()
-                .find(|stream| stream.type_ == Some(MediaStreamType::Video));
+                .find(|stream| stream.type_ == MediaStreamType::Video);
             println!(
                 "#{:02} key={:?} decision={} video={:?} {}x{} bitrate={:?} reasons={:?} name={name}",
                 position + 1,

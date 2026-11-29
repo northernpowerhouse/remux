@@ -208,6 +208,16 @@ impl Default for StreamDescriptor {
 }
 
 impl StreamDescriptor {
+    /// True only for a genuine on-disk file — reading it costs nothing beyond
+    /// local disk I/O. Every other variant (`Http`/`Rtsp`/`Torrent`/`Opendal`)
+    /// means network I/O of some form, even when proxied through our own
+    /// stream endpoint. Used to gate operations that are cheap for local files
+    /// but expensive (a full remote read) for anything else — e.g. on-demand
+    /// subtitle extraction.
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+
     pub fn http(url: impl Into<String>) -> Self {
         Self::Http {
             url: url.into(),
@@ -220,6 +230,43 @@ impl StreamDescriptor {
         Self::Rtsp { url: url.into() }
     }
 
+    /// The URL of an HTTP source a client can open itself: on a host it can
+    /// reach, needing no request headers only we would send.
+    pub fn client_reachable_url(&self) -> Option<&str> {
+        let Self::Http {
+            url,
+            request_headers,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if !request_headers.is_empty() {
+            return None;
+        }
+        url::Url::parse(url)
+            .ok()?
+            .host_str()
+            .is_some_and(|host| !is_internal_host(host))
+            .then_some(url.as_str())
+    }
+
+    /// The URL of an HLS playlist a client can open itself: an `.m3u8` it can
+    /// reach (see `client_reachable_url`). A live master playlist ffmpeg
+    /// refuses by mistake is handed to the client this way (see
+    /// `is_rejected_master_playlist`).
+    pub fn passthrough_hls_url(&self) -> Option<&str> {
+        self.client_reachable_url()
+            .filter(|url| {
+                url::Url::parse(url).is_ok_and(|parsed| {
+                    parsed
+                        .path()
+                        .to_ascii_lowercase()
+                        .ends_with(".m3u8")
+                })
+            })
+    }
+
     /// Input URL/path for ffprobe and ffmpeg (server-side tools).
     /// `Local` → raw filesystem path. `Http` → URL as-is.
     /// `Torrent`/`Opendal` → our stream proxy, which resolves them on demand.
@@ -229,19 +276,12 @@ impl StreamDescriptor {
             Self::Local(path) => path
                 .to_string_lossy()
                 .into_owned(),
-            Self::Torrent { .. } | Self::Opendal { .. } => {
-                format!("http://127.0.0.1:{}/stream/{}", port, media_id)
-            }
-        }
-    }
-
-    /// URL to hand to the Jellyfin client for direct play.
-    /// `Http` streams play directly. Everything else routes through our stream proxy
-    /// (client can't access local FS; Torrent/Opendal need server-side resolution).
-    pub fn client_url(&self, media_id: Uuid, server_base: &str) -> String {
-        match self {
-            Self::Http { url, .. } => url.clone(),
-            _ => format!("{}/stream/{}", server_base.trim_end_matches('/'), media_id),
+            Self::Torrent { .. } | Self::Opendal { .. } => format!(
+                "http://127.0.0.1:{}/stream/{}?token={}",
+                port,
+                media_id,
+                stream_link_token(media_id)
+            ),
         }
     }
 
@@ -263,35 +303,68 @@ impl StreamDescriptor {
         }
     }
 
-    /// Returns `false` only for HTTP streams whose ranged GET yields a 4xx/5xx
-    /// status or a network/timeout error. Non-HTTP variants (local, torrent,
-    /// opendal) return `true` immediately.
+    /// Returns `false` for HTTP streams whose ranged GET gets no response,
+    /// returns 4xx/5xx, lands on an AIOStreams error clip, or starts with an
+    /// archive signature; body-read errors leave the stream alive. Non-HTTP
+    /// variants return `true`.
     pub async fn is_alive(&self) -> bool {
+        self.availability()
+            .await
+            .unwrap_or(false)
+    }
+
+    /// The check behind [`Self::is_alive`]: `None` when the ranged GET times
+    /// out, as a slow debrid resolve does, rather than answering as gone. A
+    /// host that never accepts the connection is gone.
+    pub(crate) async fn availability(&self) -> Option<bool> {
         let Self::Http {
             url,
             request_headers,
             ..
         } = self
         else {
-            return true;
+            return Some(true);
         };
         let mut request = AVAILABILITY_CLIENT.get(url);
         for (key, value) in request_headers {
             request = request.header(key.as_str(), value.as_str());
         }
-        request = request.header(http::header::RANGE, "bytes=0-0");
+        request = request.header(http::header::RANGE, "bytes=0-7");
 
-        match request
+        let mut response = match request
             .send()
             .await
         {
-            Ok(r) => {
-                r.status()
-                    .as_u16()
-                    < 400
-            }
-            Err(_) => false,
+            Ok(response) => response,
+            Err(e) if e.is_timeout() && !e.is_connect() => return None,
+            Err(_) => return Some(false),
+        };
+        if response
+            .status()
+            .as_u16()
+            >= 400
+            || is_aiostreams_error_clip(response.url())
+        {
+            return Some(false);
         }
+
+        // Read only until the magic-number prefix is available; servers that
+        // ignore Range must not trigger a full download.
+        let mut head = Vec::with_capacity(8);
+        while head.len() < 8 {
+            match response
+                .chunk()
+                .await
+            {
+                Ok(Some(chunk)) => head.extend_from_slice(&chunk),
+                _ => break,
+            }
+        }
+        Some(
+            !ARCHIVE_MAGIC
+                .iter()
+                .any(|magic| head.starts_with(magic)),
+        )
     }
 
     /// Instantiate the runtime service for self-contained variants.
@@ -402,6 +475,12 @@ pub struct StreamInfo {
     pub probe_data: Option<crate::api::MediaSourceInfo>,
 }
 
+/// Sizes shown to three significant digits ("11.9 GB") are off by up to 1/200.
+const LISTED_SIZE_PRECISION_DIVISOR: u64 = 200;
+/// ±0.005 GiB: sizes shown in GiB to two decimals ("0.68 GB") are off by up to
+/// half a step, which exceeds 1/200 below 1 GiB.
+const LISTED_SIZE_ROUNDING_FLOOR: u64 = (1 << 30) / 200;
+
 impl StreamInfo {
     pub fn is_p2p(&self) -> bool {
         matches!(self.descriptor, StreamDescriptor::Torrent { .. })
@@ -446,6 +525,35 @@ impl StreamInfo {
         }
     }
 
+    /// Whether a probed file of `probed_size` bytes can't be the listed one,
+    /// i.e. a resolver failover served another release. remux's own torrent
+    /// engine never fails over to another release.
+    pub fn is_other_file(&self, probed_size: Option<i64>) -> bool {
+        let (Some(listed), Some(probed)) = (
+            self.size
+                .filter(|&s| s > 0),
+            probed_size.filter(|&s| s > 0),
+        ) else {
+            return false;
+        };
+        let tolerance = (listed.max(probed) as u64 / LISTED_SIZE_PRECISION_DIVISOR)
+            .max(LISTED_SIZE_ROUNDING_FLOOR);
+        !self.is_p2p()
+            && listed.abs_diff(probed) > tolerance
+            && (probed > listed || !self.may_list_release())
+    }
+
+    /// NZBs and torrents without a file index may list the whole release,
+    /// which no file in it can exceed.
+    fn may_list_release(&self) -> bool {
+        self.usenet_guid
+            .is_some()
+            || self
+                .nzb_url
+                .is_some()
+            || matches!(self.torrent_identity(), Some((_, None)))
+    }
+
     pub fn resolution_tag(&self) -> Option<String> {
         let src = self
             .filename
@@ -453,7 +561,7 @@ impl StreamInfo {
             .or(self
                 .name
                 .as_deref())?;
-        crate::db::min_screen_size(&hunch::hunch(src)).map(|s| s.to_owned())
+        crate::db::normalized_screen_size(&hunch::hunch(src), src)
     }
 }
 
@@ -474,6 +582,85 @@ static AVAILABILITY_CLIENT: std::sync::LazyLock<reqwest::Client> =
             .build()
             .expect("failed to build availability client")
     });
+
+/// Key for the `/stream/{id}` links this server hands to its own ffmpeg and
+/// ffprobe (see [`StreamDescriptor::server_input`]). Random per run: those
+/// links are used right away and never outlive the process.
+static STREAM_LINK_KEY: std::sync::LazyLock<[u8; 32]> =
+    std::sync::LazyLock::new(rand::random);
+
+fn stream_link_mac(media_id: Uuid) -> hmac::Hmac<sha2::Sha256> {
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&*STREAM_LINK_KEY)
+        .expect("HMAC takes a key of any length");
+    mac.update(media_id.as_bytes());
+    mac
+}
+
+/// The token a `/stream/{id}` link carries. The route is unauthenticated (ffmpeg
+/// sends no credentials), and stream ids are derived from public data, so the
+/// token is what keeps anyone else from streaming through this server.
+pub(crate) fn stream_link_token(media_id: Uuid) -> String {
+    use hmac::Mac;
+    stream_link_mac(media_id)
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Whether `token` is [`stream_link_token`] for `media_id`, compared in
+/// constant time.
+pub(crate) fn is_stream_link_token(media_id: Uuid, token: &str) -> bool {
+    use hmac::Mac;
+    let bytes: Option<Vec<u8>> = (token.len() % 2 == 0)
+        .then(|| {
+            (0..token.len())
+                .step_by(2)
+                .map(|i| {
+                    token
+                        .get(i..i + 2)
+                        .and_then(|h| u8::from_str_radix(h, 16).ok())
+                })
+                .collect()
+        })
+        .flatten();
+    bytes.is_some_and(|b| {
+        stream_link_mac(media_id)
+            .verify_slice(&b)
+            .is_ok()
+    })
+}
+
+/// Clips AIOStreams redirects to (`/static/<clip>`) when a debrid resolve
+/// fails; they are playable MP4s, so status alone reads them as alive. Mirrors
+/// `StaticFiles` in AIOStreams `utils/static-errors.ts`, minus `200.mp4`.
+const AIOSTREAMS_ERROR_CLIPS: &[&str] = &[
+    "download_failed.mp4",
+    "downloading.mp4",
+    "unavailable_for_legal_reasons.mp4",
+    "store_limit_exceeded.mp4",
+    "content_proxy_limit_reached.mp4",
+    "500.mp4",
+    "429.mp4",
+    "403.mp4",
+    "401.mp4",
+    "no_matching_file.mp4",
+    "payment_required.mp4",
+];
+
+/// Whether `url` (after redirects) is one of [`AIOSTREAMS_ERROR_CLIPS`].
+fn is_aiostreams_error_clip(url: &reqwest::Url) -> bool {
+    url.path()
+        .rsplit_once("/static/")
+        .is_some_and(|(_, clip)| AIOSTREAMS_ERROR_CLIPS.contains(&clip))
+}
+
+/// Archive signatures (RAR, 7z, ZIP) occasionally served by debrid links in
+/// place of the video file; ffmpeg cannot play them.
+const ARCHIVE_MAGIC: &[&[u8]] =
+    &[b"Rar!\x1a\x07", b"7z\xbc\xaf\x27\x1c", b"PK\x03\x04"];
 
 static STREAM_PROXY_CLIENT: std::sync::LazyLock<reqwest::Client> =
     std::sync::LazyLock::new(|| {
@@ -577,7 +764,26 @@ impl HttpSource {
             .await
             .context_bad_request("upstream request failed")?;
 
+        // A resolve can fail after any liveness check; AIOStreams then
+        // redirects to an error clip, which is not the release.
+        if is_aiostreams_error_clip(upstream.url()) {
+            return Err(anyhow::anyhow!(
+                "upstream redirected to an AIOStreams error clip"
+            ))
+            .context_bad_gateway("upstream redirected to an error clip");
+        }
+
         let upstream_status = upstream.status();
+        // reqwest follows redirects that carry a usable `Location`, so a 3xx
+        // reaching us has none (or the hop limit ran out). Mirroring it would
+        // send the client a redirect with no target, as the header whitelist
+        // below drops `Location`; fail loudly instead.
+        if upstream_status.is_redirection() {
+            return Err(anyhow::anyhow!(
+                "upstream answered {upstream_status} without a followable Location"
+            ))
+            .context_bad_gateway("upstream redirect has no usable target");
+        }
         let upstream_headers = upstream
             .headers()
             .clone();
@@ -608,9 +814,97 @@ impl HttpSource {
                     .saturating_add(1);
                 (start, end, length)
             });
+        let client_range = headers
+            .get(http::header::RANGE)
+            .and_then(|value| {
+                value
+                    .to_str()
+                    .ok()
+            });
+        // The upstream ignored the Range request and sent the whole body
+        // (typical for plain file servers behind a .strm). Serve the range
+        // ourselves by skipping into the upstream body.
+        let upstream_length = upstream_headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|value| {
+                value
+                    .to_str()
+                    .ok()
+            })
+            .and_then(|value| {
+                value
+                    .parse::<u64>()
+                    .ok()
+            });
+        let self_served = (client_range.is_some()
+            && requested_range.is_none()
+            && upstream_status == http::StatusCode::OK)
+            .then(|| match (client_range, upstream_length) {
+                (range, Some(total)) => match resolve_range(range, total) {
+                    RangeRequest::Partial(start, end) => {
+                        Some((start, end, Some(total)))
+                    }
+                    RangeRequest::Unsatisfiable => {
+                        Some((u64::MAX, u64::MAX, Some(total)))
+                    }
+                    RangeRequest::Full => None,
+                },
+                // Unknown length: the real bounds cannot be determined, so
+                // keep the plain 200 rather than advertise made-up offsets.
+                _ => None,
+            })
+            .flatten();
+        if let Some((u64::MAX, _, Some(total))) = self_served {
+            return Ok(range_not_satisfiable(total));
+        }
         let stream = upstream
             .bytes_stream()
             .map_err(io::Error::other);
+        if let Some((start, end, total)) = self_served {
+            let end = total
+                .map(|total| end.min(total.saturating_sub(1)))
+                .unwrap_or(end);
+            let length = end - start + 1;
+            let mut reader = Box::pin(StreamReader::new(stream));
+            tokio::io::copy(&mut (&mut reader).take(start), &mut tokio::io::sink())
+                .await
+                .context_bad_request("upstream read failed")?;
+            let mut resp = Response::builder()
+                .status(http::StatusCode::PARTIAL_CONTENT)
+                .body(Body::from_stream(ReaderStream::new(reader.take(length))))
+                .unwrap();
+            let out = resp.headers_mut();
+            if let Some(v) = upstream_headers.get(http::header::CONTENT_TYPE) {
+                out.insert(http::header::CONTENT_TYPE, v.clone());
+            } else {
+                out.insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/octet-stream"),
+                );
+            }
+            out.insert(
+                http::header::ACCEPT_RANGES,
+                http::HeaderValue::from_static("bytes"),
+            );
+            if total.is_some() {
+                out.insert(
+                    http::header::CONTENT_LENGTH,
+                    http::HeaderValue::from_str(&length.to_string())
+                        .expect("range length is a valid header"),
+                );
+            }
+            out.insert(
+                http::header::CONTENT_RANGE,
+                http::HeaderValue::from_str(&format!(
+                    "bytes {start}-{end}/{}",
+                    total
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| "*".to_string())
+                ))
+                .expect("range is a valid header"),
+            );
+            return Ok(resp);
+        }
         let body = if let Some((_, _, length)) = bounded_range {
             Body::from_stream(ReaderStream::new(StreamReader::new(stream).take(length)))
         } else {
@@ -656,6 +950,8 @@ impl HttpSource {
                 http::HeaderValue::from_static("application/octet-stream"),
             );
         }
+        out.entry(http::header::ACCEPT_RANGES)
+            .or_insert(http::HeaderValue::from_static("bytes"));
 
         Ok(resp)
     }
@@ -701,47 +997,48 @@ impl StreamSource for LocalSource {
         let file_size = metadata.len();
         let content_type = mime_from_path(&self.path);
 
-        let range_str = headers
+        let range_header = headers
             .get(http::header::RANGE)
             .and_then(|v| {
                 v.to_str()
                     .ok()
-            })
-            .map(str::to_owned);
+            });
 
-        if let Some(range) = range_str {
-            let (start, end) = parse_range(&range, file_size)
-                .context_bad_request("invalid Range header")?;
-            let length = end - start + 1;
+        match resolve_range(range_header, file_size) {
+            RangeRequest::Unsatisfiable => Ok(range_not_satisfiable(file_size)),
+            RangeRequest::Partial(start, end) => {
+                let length = end - start + 1;
 
-            let mut file = file;
-            file.seek(std::io::SeekFrom::Start(start))
-                .await
-                .context_bad_request("seek failed")?;
+                let mut file = file;
+                file.seek(std::io::SeekFrom::Start(start))
+                    .await
+                    .context_bad_request("seek failed")?;
 
-            let body = Body::from_stream(ReaderStream::new(file.take(length)));
+                let body = Body::from_stream(ReaderStream::new(file.take(length)));
 
-            Ok(Response::builder()
-                .status(http::StatusCode::PARTIAL_CONTENT)
-                .header(http::header::CONTENT_TYPE, content_type)
-                .header(http::header::CONTENT_LENGTH, length)
-                .header(http::header::ACCEPT_RANGES, "bytes")
-                .header(
-                    http::header::CONTENT_RANGE,
-                    format!("bytes {}-{}/{}", start, end, file_size),
-                )
-                .body(body)
-                .unwrap())
-        } else {
-            let body = Body::from_stream(ReaderStream::new(file));
+                Ok(Response::builder()
+                    .status(http::StatusCode::PARTIAL_CONTENT)
+                    .header(http::header::CONTENT_TYPE, content_type)
+                    .header(http::header::CONTENT_LENGTH, length)
+                    .header(http::header::ACCEPT_RANGES, "bytes")
+                    .header(
+                        http::header::CONTENT_RANGE,
+                        format!("bytes {}-{}/{}", start, end, file_size),
+                    )
+                    .body(body)
+                    .unwrap())
+            }
+            RangeRequest::Full => {
+                let body = Body::from_stream(ReaderStream::new(file));
 
-            Ok(Response::builder()
-                .status(http::StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, content_type)
-                .header(http::header::CONTENT_LENGTH, file_size)
-                .header(http::header::ACCEPT_RANGES, "bytes")
-                .body(body)
-                .unwrap())
+                Ok(Response::builder()
+                    .status(http::StatusCode::OK)
+                    .header(http::header::CONTENT_TYPE, content_type)
+                    .header(http::header::CONTENT_LENGTH, file_size)
+                    .header(http::header::ACCEPT_RANGES, "bytes")
+                    .body(body)
+                    .unwrap())
+            }
         }
     }
 }
@@ -784,29 +1081,64 @@ impl StreamSource for TorrentSource {
     }
 }
 
-pub fn parse_range(range: &str, file_size: u64) -> anyhow::Result<(u64, u64)> {
-    let bytes = range
-        .strip_prefix("bytes=")
-        .ok_or_else(|| anyhow::anyhow!("expected bytes= prefix"))?;
-    let (start_str, end_str) = bytes
-        .split_once('-')
-        .ok_or_else(|| anyhow::anyhow!("malformed range"))?;
+/// How a request's `Range` header applies to a body of known size.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RangeRequest {
+    /// No usable `Range`: serve the whole body. Malformed and multi-range
+    /// headers land here too, which RFC 9110 allows.
+    Full,
+    /// Inclusive byte range to serve with a 206.
+    Partial(u64, u64),
+    /// Nothing of the body is in range: answer 416.
+    Unsatisfiable,
+}
 
-    if start_str.is_empty() {
-        let suffix: u64 = end_str.parse()?;
-        return Ok((file_size.saturating_sub(suffix), file_size - 1));
-    }
-
-    let start: u64 = start_str.parse()?;
-    let end: u64 = if end_str.is_empty() {
-        file_size - 1
-    } else {
-        end_str
-            .parse::<u64>()?
-            .min(file_size - 1)
+pub fn resolve_range(range: Option<&str>, total: u64) -> RangeRequest {
+    let Some(spec) = range.and_then(|r| r.strip_prefix("bytes=")) else {
+        return RangeRequest::Full;
     };
+    let Some((start, end)) = spec
+        .split_once('-')
+        .filter(|_| !spec.contains(','))
+    else {
+        return RangeRequest::Full;
+    };
+    let (start, end) = (start.trim(), end.trim());
+    if start.is_empty() {
+        let Ok(suffix) = end.parse::<u64>() else {
+            return RangeRequest::Full;
+        };
+        return if suffix == 0 || total == 0 {
+            RangeRequest::Unsatisfiable
+        } else {
+            RangeRequest::Partial(total.saturating_sub(suffix), total - 1)
+        };
+    }
+    let Ok(start) = start.parse::<u64>() else {
+        return RangeRequest::Full;
+    };
+    let end = if end.is_empty() {
+        u64::MAX
+    } else {
+        match end.parse::<u64>() {
+            Ok(end) if end >= start => end,
+            _ => return RangeRequest::Full,
+        }
+    };
+    if start >= total {
+        return RangeRequest::Unsatisfiable;
+    }
+    RangeRequest::Partial(start, end.min(total - 1))
+}
 
-    Ok((start, end))
+pub fn range_not_satisfiable(total: u64) -> Response {
+    Response::builder()
+        .status(http::StatusCode::RANGE_NOT_SATISFIABLE)
+        .header(http::header::ACCEPT_RANGES, "bytes")
+        .header(http::header::CONTENT_RANGE, format!("bytes */{total}"))
+        .header(http::header::CONTENT_LENGTH, 0)
+        .body(Body::empty())
+        .unwrap()
 }
 
 pub fn mime_from_path(path: &std::path::Path) -> &'static str {
@@ -826,33 +1158,64 @@ pub fn mime_from_path(path: &std::path::Path) -> &'static str {
     "application/octet-stream"
 }
 
-/// Extract the `urn:btih:` info-hash from a magnet URI.
-fn extract_btih(magnet: &str) -> Option<String> {
-    url::Url::parse(magnet)
-        .ok()?
-        .query_pairs()
-        .find(|(k, _)| k == "xt")
-        .and_then(|(_, v)| {
-            v.strip_prefix("urn:btih:")
-                .map(|h| h.to_ascii_lowercase())
-        })
-}
-
-fn extract_query_param(url: &str, param: &str) -> Option<String> {
-    url::Url::parse(url)
-        .ok()?
-        .query_pairs()
-        .find(|(k, _)| k == param)
-        .map(|(_, v)| v.into_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        HttpSource, STREAM_PROXY_CLIENT, StreamDescriptor, TrackerUrl, is_tracker_url,
-        mime_from_path,
+        HttpSource, RangeRequest, STREAM_PROXY_CLIENT, StreamDescriptor, StreamInfo,
+        TrackerUrl, is_tracker_url, mime_from_path, resolve_range,
     };
+    use axum::response::Response;
     use std::path::Path;
+
+    #[test]
+    fn only_a_reachable_hls_playlist_without_headers_is_passed_through() {
+        let url = "https://content.uplynk.com/channel/abc.M3U8?pbs=1";
+        assert_eq!(StreamDescriptor::http(url).passthrough_hls_url(), Some(url));
+        for not in [
+            "https://example.com/movie.mp4",
+            "https://example.com/live.ts?f=.m3u8",
+            "http://192.168.1.10/live.m3u8",
+            "http://tvheadend:9981/live.m3u8",
+        ] {
+            assert_eq!(
+                StreamDescriptor::http(not).passthrough_hls_url(),
+                None,
+                "{not}"
+            );
+        }
+        let with_headers = StreamDescriptor::Http {
+            url: url.into(),
+            request_headers: [("Referer".to_string(), "https://x".to_string())].into(),
+            response_headers: Default::default(),
+        };
+        assert_eq!(with_headers.passthrough_hls_url(), None);
+        assert_eq!(
+            StreamDescriptor::rtsp("rtsp://cam/live.m3u8").passthrough_hls_url(),
+            None
+        );
+    }
+
+    /// Dispatcharr's channel URLs name no `.m3u8`, and on a tailnet their host
+    /// is CGNAT, which only we can reach.
+    #[test]
+    fn a_source_on_a_private_or_cgnat_host_is_not_client_reachable() {
+        let public = "https://tv.example.com/proxy/ts/stream/abc?output_format=hls";
+        assert_eq!(
+            StreamDescriptor::http(public).client_reachable_url(),
+            Some(public)
+        );
+        assert_eq!(StreamDescriptor::http(public).passthrough_hls_url(), None);
+        for internal in [
+            "http://100.66.144.82:9191/proxy/ts/stream/abc?output_format=hls",
+            "http://192.168.1.10:9191/proxy/ts/stream/abc",
+        ] {
+            assert_eq!(
+                StreamDescriptor::http(internal).client_reachable_url(),
+                None,
+                "{internal}"
+            );
+        }
+    }
 
     #[test]
     fn mime_from_path_video() {
@@ -936,6 +1299,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_host_that_never_connects_is_gone_not_slow() {
+        // TEST-NET-1: never routed, so the connect fails or hits the
+        // connect timeout.
+        let descriptor = StreamDescriptor::http("http://192.0.2.1/release.mkv");
+        assert_eq!(
+            descriptor
+                .availability()
+                .await,
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn is_alive_rejects_error_clips_and_archives() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/playback/failed");
+            then.status(307)
+                .header("Location", "/static/download_failed.mp4");
+        });
+        for (path, body) in [
+            ("/static/download_failed.mp4", &b"\x00\x00\x00\x20ftyp"[..]),
+            ("/archive.mkv", b"Rar!\x1a\x07\x01\x00"),
+            ("/movie.mkv", b"\x1a\x45\xdf\xa3\x01\x00\x00\x00"),
+        ] {
+            server.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(path);
+                then.status(206)
+                    .body(body);
+            });
+        }
+
+        for (path, alive) in [
+            ("/playback/failed", false),
+            ("/archive.mkv", false),
+            ("/movie.mkv", true),
+        ] {
+            assert_eq!(
+                StreamDescriptor::http(server.url(path))
+                    .is_alive()
+                    .await,
+                alive,
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn torrent_proxy_bounds_finite_ranges() {
         let server = httpmock::MockServer::start();
         let payload = vec![b'x'; 2048];
@@ -977,6 +1390,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn static_stream_never_mirrors_a_redirect_without_location() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/no-target");
+            then.status(307);
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/hop");
+            then.status(307)
+                .header("Location", "/file.flac");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/file.flac");
+            then.status(200)
+                .body(vec![b'x'; 16]);
+        });
+
+        let serve = |path: &str| {
+            let source = HttpSource {
+                url: format!("{}{path}", server.base_url()),
+                request_headers: Default::default(),
+                response_headers: Default::default(),
+            };
+            async move {
+                let mut headers = http::HeaderMap::new();
+                headers.insert(
+                    http::header::RANGE,
+                    http::HeaderValue::from_static("bytes=0-"),
+                );
+                source
+                    .serve_inner(&headers, false)
+                    .await
+            }
+        };
+
+        // A 3xx with no Location must not reach the client as a 3xx.
+        assert!(
+            serve("/no-target")
+                .await
+                .is_err()
+        );
+
+        // A redirect with a Location is followed, not mirrored.
+        let followed = serve("/hop")
+            .await
+            .unwrap();
+        assert!(
+            followed
+                .status()
+                .is_success()
+        );
+    }
+
+    #[tokio::test]
+    async fn static_stream_refuses_an_aiostreams_error_clip() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/playback/blocked");
+            then.status(307)
+                .header("Location", "/static/unavailable_for_legal_reasons.mp4");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/static/unavailable_for_legal_reasons.mp4");
+            then.status(200)
+                .body("error clip");
+        });
+        let source = HttpSource {
+            url: server.url("/playback/blocked"),
+            request_headers: Default::default(),
+            response_headers: Default::default(),
+        };
+
+        let blocked = source
+            .serve_inner(&http::HeaderMap::new(), false)
+            .await
+            .err()
+            .expect("the error clip must not be served");
+        assert_eq!(blocked.status(), http::StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
     async fn torrent_proxy_does_not_rewrite_full_responses_as_partial() {
         let server = httpmock::MockServer::start();
         let payload = vec![b'x'; 2048];
@@ -1009,6 +1508,145 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body.len(), 2048);
+    }
+
+    #[test]
+    fn resolve_range_handles_every_range_form() {
+        let r = |range, total| resolve_range(Some(range), total);
+        assert_eq!(r("bytes=100-199", 1000), RangeRequest::Partial(100, 199));
+        assert_eq!(r("bytes=900-", 1000), RangeRequest::Partial(900, 999));
+        assert_eq!(r("bytes=-50", 1000), RangeRequest::Partial(950, 999));
+        assert_eq!(r("bytes=-5000", 1000), RangeRequest::Partial(0, 999));
+        assert_eq!(r("bytes=0-5000", 1000), RangeRequest::Partial(0, 999));
+        assert_eq!(r("bytes=1000-", 1000), RangeRequest::Unsatisfiable);
+        assert_eq!(r("bytes=-0", 1000), RangeRequest::Unsatisfiable);
+        assert_eq!(r("bytes=0-1", 0), RangeRequest::Unsatisfiable);
+        assert_eq!(r("bytes=5-1", 1000), RangeRequest::Full);
+        assert_eq!(r("bytes=0-1,5-6", 1000), RangeRequest::Full);
+        assert_eq!(r("items=0-1", 1000), RangeRequest::Full);
+        assert_eq!(resolve_range(None, 1000), RangeRequest::Full);
+    }
+
+    async fn serve_from_upstream_without_range_support(
+        range: Option<&'static str>,
+    ) -> Response {
+        let server = httpmock::MockServer::start();
+        let payload: Vec<u8> = (0..=255u8)
+            .cycle()
+            .take(1000)
+            .collect();
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/file.mp3");
+            then.status(200)
+                .header("Content-Type", "audio/mpeg")
+                .body(payload);
+        });
+        let source = HttpSource {
+            url: format!("{}/file.mp3", server.base_url()),
+            request_headers: Default::default(),
+            response_headers: Default::default(),
+        };
+        let mut headers = http::HeaderMap::new();
+        if let Some(range) = range {
+            headers.insert(http::header::RANGE, http::HeaderValue::from_static(range));
+        }
+        source
+            .serve_inner(&headers, false)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_source_serves_ranges_itself_when_upstream_ignores_them() {
+        let response =
+            serve_from_upstream_without_range_support(Some("bytes=100-199")).await;
+        assert_eq!(response.status(), http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[http::header::CONTENT_LENGTH], "100");
+        assert_eq!(
+            response.headers()[http::header::CONTENT_RANGE],
+            "bytes 100-199/1000"
+        );
+        assert_eq!(response.headers()[http::header::ACCEPT_RANGES], "bytes");
+        let body = axum::body::to_bytes(response.into_body(), 2048)
+            .await
+            .unwrap();
+        assert_eq!(body.len(), 100);
+        assert_eq!(body[0], 100);
+        assert_eq!(body[99], 199);
+
+        let response =
+            serve_from_upstream_without_range_support(Some("bytes=-10")).await;
+        assert_eq!(response.status(), http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response.headers()[http::header::CONTENT_RANGE],
+            "bytes 990-999/1000"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_source_keeps_the_full_response_when_upstream_has_no_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener
+                .accept()
+                .await
+                .unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = socket
+                .read(&mut buf)
+                .await;
+            // No Content-Length: the body ends when the connection closes.
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n0123456789")
+                .await
+                .unwrap();
+        });
+        let source = HttpSource {
+            url: format!("http://{addr}/file.mp3"),
+            request_headers: Default::default(),
+            response_headers: Default::default(),
+        };
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::RANGE,
+            http::HeaderValue::from_static("bytes=0-"),
+        );
+        let response = source
+            .serve_inner(&headers, false)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert!(
+            !response
+                .headers()
+                .contains_key(http::header::CONTENT_RANGE)
+        );
+        let body = axum::body::to_bytes(response.into_body(), 2048)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"0123456789");
+    }
+
+    #[tokio::test]
+    async fn http_source_answers_416_and_advertises_ranges() {
+        let response =
+            serve_from_upstream_without_range_support(Some("bytes=5000-")).await;
+        assert_eq!(response.status(), http::StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            response.headers()[http::header::CONTENT_RANGE],
+            "bytes */1000"
+        );
+
+        let response = serve_from_upstream_without_range_support(None).await;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(response.headers()[http::header::ACCEPT_RANGES], "bytes");
     }
 
     #[tokio::test]
@@ -1047,5 +1685,60 @@ mod tests {
         resp.text()
             .await
             .expect("body should drain");
+    }
+
+    #[test]
+    fn is_other_file_only_when_listing_rounding_cannot_explain_the_size() {
+        let indexed = StreamInfo {
+            torrent_info_hash: Some("abc123".into()),
+            torrent_file_idx: Some(0),
+            ..Default::default()
+        };
+        let unindexed = StreamInfo {
+            torrent_info_hash: Some("abc123".into()),
+            ..Default::default()
+        };
+        let nzb = StreamInfo {
+            nzb_url: Some("https://indexer.example/api?t=get&id=1".into()),
+            ..Default::default()
+        };
+        let p2p = StreamInfo {
+            descriptor: StreamDescriptor::Torrent {
+                info_hash: "abc123".into(),
+                file_hint: None,
+                file_idx: None,
+                trackers: vec![],
+            },
+            ..Default::default()
+        };
+        let (listed, smaller, larger) = (12_811_223_977, 8_657_935_338, 19_000_000_000);
+        let cases = [
+            (&indexed, listed, smaller, true),
+            (&indexed, listed, larger, true),
+            // 0.33% off: within three-significant-digit rounding.
+            (&indexed, listed, listed - 42_000_000, false),
+            // 0.53% off, but within the 0.005 GiB rounding floor.
+            (&indexed, 730_144_440, 734_003_200, false),
+            (&indexed, 730_144_440, 740_000_000, true),
+            // May list the whole release: only a larger file contradicts it.
+            (&unindexed, listed, smaller, false),
+            (&unindexed, listed, larger, true),
+            (&nzb, listed, smaller, false),
+            (&nzb, listed, larger, true),
+            (&p2p, listed, larger, false),
+        ];
+        for (si, listed, probed, other) in cases {
+            let si = StreamInfo {
+                size: Some(listed),
+                ..si.clone()
+            };
+            assert_eq!(
+                si.is_other_file(Some(probed)),
+                other,
+                "{listed} vs {probed}"
+            );
+            assert!(!si.is_other_file(None));
+        }
+        assert!(!indexed.is_other_file(Some(smaller)));
     }
 }

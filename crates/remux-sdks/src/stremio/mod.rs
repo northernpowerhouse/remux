@@ -1,5 +1,4 @@
-use crate::{CachedEndpoint, ClientError, Endpoint, RestClient};
-use http::Method;
+use crate::{CachedEndpoint, Endpoint, RestClient};
 
 use anyhow::Result;
 //use chrono::{DateTime, Utc};
@@ -86,6 +85,7 @@ impl Endpoint for ManifestEndpoint {
 
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Manifest {
     pub id: String,
     pub name: String,
@@ -132,9 +132,11 @@ fn deserialize_simple<'de, D>(d: D) -> Result<ResourceType, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    // Only accept a string for the Simple variant:
+    // Only accept a string for the Simple variant. A name this server does not
+    // know is kept as `Other`, like the detailed form does: a manifest listing
+    // a resource of its own must still be readable.
     let s = String::deserialize(d)?;
-    ResourceType::from_str(&s).map_err(serde::de::Error::custom)
+    Ok(ResourceType::from_str(&s).unwrap_or(ResourceType::Other(s)))
 }
 
 impl Resource {
@@ -184,16 +186,7 @@ pub struct Catalog {
     pub extra: Vec<ExtraProp>,
 }
 
-impl Catalog {
-    fn has_search(&self) -> bool {
-        for extra in &self.extra {
-            if extra.name == "search".to_string() {
-                return true;
-            }
-        }
-        false
-    }
-}
+impl Catalog {}
 
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,22 +299,39 @@ impl Endpoint for MetaEndpoint {
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetaResponse {
-    pub meta: Meta,
+    /// Absent (or null) when the addon does not know the id: Cinemeta answers
+    /// 200 `{}` for those, and others (AniSync) 200 `{"meta":{}}`.
+    #[serde(default, deserialize_with = "deserialize_meta")]
+    pub meta: Option<Meta>,
 }
 
-// TODO: The Stremio subtitles protocol accepts a `filename` extra prop for
-// better addon-side matching, but this is still unimplemented — subtitle
-// fetches happen once per item (`stremio_subtitles(media: &db::Media)`), and
-// a single item can have multiple sources with different filenames, so there
-// isn't yet a single filename to send here. Client-side is_release_match
-// filtering (subtitle_selection.rs) works around this by ranking whatever
-// the addon returns, not by asking it for release-specific results.
+/// A `meta` that is null or an empty object means "unknown id", not a
+/// malformed response.
+fn deserialize_meta<'de, D>(deserializer: D) -> Result<Option<Meta>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Object(map)) if map.is_empty() => Ok(None),
+        Some(value) => serde_json::from_value(value)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+/// `/subtitles/{type}/{id}/{extraArgs}.json`. The optional `filename` and
+/// `videoSize` extras let addons match the subtitle to the exact release being
+/// played; without them an addon can only return a list for the title.
 #[derive(Debug, Clone)]
 pub struct SubtitlesEndpoint {
     pub media_type: MediaType,
     pub imdb_id: String,
     pub season: Option<i64>,
     pub episode: Option<i64>,
+    pub filename: Option<String>,
+    pub video_size: Option<i64>,
 }
 
 impl Endpoint for SubtitlesEndpoint {
@@ -334,7 +344,27 @@ impl Endpoint for SubtitlesEndpoint {
                 .imdb_id
                 .clone(),
         };
-        format!("/subtitles/{}/{}.json", self.media_type, id)
+        let mut extras = Vec::new();
+        if let Some(size) = self.video_size {
+            extras.push(format!("videoSize={size}"));
+        }
+        if let Some(name) = self
+            .filename
+            .as_deref()
+            .filter(|name| !name.is_empty())
+        {
+            extras.push(format!("filename={}", urlencoding::encode(name)));
+        }
+        if extras.is_empty() {
+            format!("/subtitles/{}/{}.json", self.media_type, id)
+        } else {
+            format!(
+                "/subtitles/{}/{}/{}.json",
+                self.media_type,
+                id,
+                extras.join("&")
+            )
+        }
     }
 }
 
@@ -360,14 +390,127 @@ pub struct Subtitle {
     pub ai_translated: Option<bool>,
 }
 
+/// A legacy `trailers` entry: `{source, type}` with `source` a YouTube id.
+/// Stremio also accepts a YouTube stream (`{ytId}`) here.
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Trailer {
     pub source: Option<String>,
+    pub yt_id: Option<String>,
     pub name: Option<String>,
+    pub title: Option<String>,
     pub lang: Option<String>,
     pub r#type: Option<String>,
+}
+
+/// A `trailerStreams` entry: a stream, of which a YouTube id or a URL plays
+/// as a trailer.
+#[skip_serializing_none]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrailerStream {
+    pub yt_id: Option<String>,
+    pub url: Option<String>,
+    pub name: Option<String>,
+    pub title: Option<String>,
+}
+
+/// A `links` entry. Stremio's are `{name, category, url}`; Trailerio sends
+/// `{trailers, provider}` with `trailers` a direct video URL.
+#[skip_serializing_none]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Link {
+    pub name: Option<String>,
+    pub category: Option<String>,
+    pub url: Option<String>,
+    pub trailers: Option<String>,
+    pub provider: Option<String>,
+}
+
+/// Where a trailer plays from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrailerSource {
+    YouTube(String),
+    Url(String),
+}
+
+/// A trailer a meta lists, read the way stremio-core reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaTrailer {
+    pub source: TrailerSource,
+    pub name: Option<String>,
+}
+
+impl TrailerStream {
+    fn to_trailer(&self) -> Option<MetaTrailer> {
+        let source = match (non_empty(&self.yt_id), non_empty(&self.url)) {
+            (Some(id), _) => TrailerSource::YouTube(id),
+            (None, Some(url)) => TrailerSource::Url(url),
+            (None, None) => return None,
+        };
+        Some(MetaTrailer {
+            source,
+            name: non_empty(&self.name).or_else(|| non_empty(&self.title)),
+        })
+    }
+}
+
+fn non_empty(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// A list whose malformed entries are dropped instead of failing the whole
+/// meta: trailers are a nice-to-have, never a reason to lose an item.
+fn deserialize_lenient_list<'de, D, T>(de: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Ok(match Option::<serde_json::Value>::deserialize(de)? {
+        Some(serde_json::Value::Array(items)) => Some(
+            items
+                .into_iter()
+                .filter_map(|item| serde_json::from_value(item).ok())
+                .collect(),
+        ),
+        _ => None,
+    })
+}
+
+/// The trailers in `trailer_streams`, or, without it, in the legacy
+/// `trailers` (only those of type `Trailer`, as stremio-core does).
+fn read_trailers(
+    trailer_streams: Option<&[TrailerStream]>,
+    legacy: Option<&[Trailer]>,
+) -> Vec<MetaTrailer> {
+    if let Some(streams) = trailer_streams {
+        return streams
+            .iter()
+            .filter_map(TrailerStream::to_trailer)
+            .collect();
+    }
+    legacy
+        .unwrap_or_default()
+        .iter()
+        .filter(|t| {
+            t.r#type
+                .as_deref()
+                .is_none_or(|kind| kind.eq_ignore_ascii_case("trailer"))
+        })
+        .filter_map(|t| {
+            Some(MetaTrailer {
+                source: TrailerSource::YouTube(
+                    non_empty(&t.source).or_else(|| non_empty(&t.yt_id))?,
+                ),
+                name: non_empty(&t.name).or_else(|| non_empty(&t.title)),
+            })
+        })
+        .collect()
 }
 
 #[derive(
@@ -412,6 +555,12 @@ pub enum ReleaseInfo {
     Ongoing { start: i32 },
     /// Series has ended (e.g. `"2016-2025"`).
     Ended { start: i32, end: i32 },
+    /// A live TV listing that is on air now (`"LIVE"`), sent by addons that
+    /// give no `released` time.
+    Live,
+    /// A listing's start time, sent by addons that give no `released` time
+    /// (e.g. `"29 Nov 2026 · 10:30 UTC"` or an RFC 3339 timestamp).
+    StartsAt(DateTime<Utc>),
 }
 
 impl ReleaseInfo {
@@ -421,6 +570,32 @@ impl ReleaseInfo {
             _ => None,
         }
     }
+}
+
+/// A start time written as text: RFC 3339, or a day, month name, year and
+/// UTC time with any separator between date and time
+/// (`"29 Nov 2026 · 10:30 UTC"`).
+fn parse_release_datetime(s: &str) -> Option<DateTime<Utc>> {
+    let s = s.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    let words: Vec<&str> = s
+        .split(|c: char| c.is_whitespace() || c == '·' || c == ',' || c == '|')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let [day, month, year, time, rest @ ..] = words.as_slice() else {
+        return None;
+    };
+    if !matches!(rest, [] | ["UTC"] | ["GMT"] | ["Z"]) {
+        return None;
+    }
+    chrono::NaiveDateTime::parse_from_str(
+        &format!("{day} {month} {year} {time}"),
+        "%d %b %Y %H:%M",
+    )
+    .ok()
+    .map(|dt| dt.and_utc())
 }
 
 impl<'de> serde::Deserialize<'de> for ReleaseInfo {
@@ -437,6 +612,15 @@ impl<'de> serde::Deserialize<'de> for ReleaseInfo {
             Raw::Int(n) => return Ok(ReleaseInfo::Year(n)),
             Raw::Str(s) => s,
         };
+
+        if s.trim()
+            .eq_ignore_ascii_case("live")
+        {
+            return Ok(ReleaseInfo::Live);
+        }
+        if let Some(start) = parse_release_datetime(&s) {
+            return Ok(ReleaseInfo::StartsAt(start));
+        }
 
         // Normalize en dash (U+2013) and em dash (U+2014) to ASCII hyphen.
         let s = s
@@ -509,7 +693,13 @@ pub struct Meta {
     //pub year: String,
     pub moviedb_id: Option<u64>,
 
+    /// Legacy trailers; see [`Meta::trailers`].
+    #[serde(default, deserialize_with = "deserialize_lenient_list")]
     pub trailers: Option<Vec<Trailer>>,
+    #[serde(default, deserialize_with = "deserialize_lenient_list")]
+    pub trailer_streams: Option<Vec<TrailerStream>>,
+    #[serde(default, deserialize_with = "deserialize_lenient_list")]
+    pub links: Option<Vec<Link>>,
 
     pub background: Option<String>,
     pub logo: Option<String>,
@@ -532,8 +722,6 @@ pub struct Meta {
 
     // #[serde(rename = "videos")]
     pub videos: Option<Vec<Episode>>,
-    // pub trailer_streams: Option<Vec<String>>,
-    // pub links: Option<Vec<Link>>,
     #[serde(
         default,
         rename = "app_extras",
@@ -543,11 +731,34 @@ pub struct Meta {
 }
 
 impl Meta {
+    /// The meta's trailers: `trailerStreams`, or the legacy `trailers` without
+    /// it, followed by the direct videos Trailerio lists in `links`.
+    pub fn trailers(&self) -> Vec<MetaTrailer> {
+        let mut trailers = read_trailers(
+            self.trailer_streams
+                .as_deref(),
+            self.trailers
+                .as_deref(),
+        );
+        trailers.extend(
+            self.links
+                .iter()
+                .flatten()
+                .filter_map(|link| {
+                    Some(MetaTrailer {
+                        source: TrailerSource::Url(non_empty(&link.trailers)?),
+                        name: non_empty(&link.provider),
+                    })
+                }),
+        );
+        trailers
+    }
+
     /// Fetch the full meta from AIO and replace `self` with it.
     /// Catalog responses are often partial (missing `imdb_id` etc.); calling
     /// this upgrades the item to complete metadata before DB conversion.
     pub async fn resolve(&mut self, client: &RestClient) -> Result<()> {
-        *self = client
+        let response = client
             .execute(
                 MetaEndpoint {
                     media_type: self
@@ -561,8 +772,11 @@ impl Meta {
                 }
                 .with_cache(std::time::Duration::from_secs(3600)),
             )
-            .await?
-            .meta;
+            .await?;
+        // The addon does not know this id: keep the partial item as is.
+        if let Some(meta) = response.meta {
+            *self = meta;
+        }
         Ok(())
     }
 
@@ -837,8 +1051,18 @@ pub struct Episode {
     pub directors: Option<Vec<String>>,
     pub writers: Option<Vec<String>>,
     pub cast: Option<Vec<CastMember>>,
+    #[serde(default, deserialize_with = "deserialize_lenient_list")]
+    pub trailer_streams: Option<Vec<TrailerStream>>,
 }
 impl Episode {
+    pub fn trailers(&self) -> Vec<MetaTrailer> {
+        read_trailers(
+            self.trailer_streams
+                .as_deref(),
+            None,
+        )
+    }
+
     pub fn get_name(&self) -> Option<String> {
         self.name
             .clone()
@@ -1099,8 +1323,172 @@ pub fn client(base: &str) -> Result<RestClient, url::ParseError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MediaType, Meta, ReleaseInfo, Stream, parse_duration_lossy};
+    #[test]
+    fn unknown_ids_are_an_empty_meta_not_an_error() {
+        for body in [r#"{}"#, r#"{"meta":null}"#, r#"{"meta":{}}"#] {
+            let response: MetaResponse = serde_json::from_str(body).unwrap();
+            assert!(
+                response
+                    .meta
+                    .is_none(),
+                "{body}"
+            );
+        }
+        assert!(
+            serde_json::from_str::<MetaResponse>(r#"{"meta":{"id":"x"}}"#).is_err()
+        );
+    }
+
+    use super::{
+        Endpoint, Episode, MediaType, Meta, MetaResponse, MetaTrailer, ReleaseInfo,
+        Stream, SubtitlesEndpoint, TrailerSource, parse_duration_lossy,
+    };
     use std::time::Duration;
+
+    fn meta(extra: serde_json::Value) -> Meta {
+        let mut body = serde_json::json!({"id": "tt1375666", "type": "movie", "name": "Inception"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(
+                extra
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+        serde_json::from_value(body).unwrap()
+    }
+
+    fn youtube(id: &str, name: Option<&str>) -> MetaTrailer {
+        MetaTrailer {
+            source: TrailerSource::YouTube(id.into()),
+            name: name.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn trailer_streams_replace_the_legacy_trailers() {
+        // Cinemeta sends both; stremio-core reads only `trailerStreams` then.
+        let meta = meta(serde_json::json!({
+            "trailers": [{"source": "old", "type": "Trailer"}],
+            "trailerStreams": [
+                {"title": "Inception", "ytId": "cdx31ak4KbQ"},
+                {"url": "https://cdn.example/trailer.mp4", "name": "1080p"},
+                {"title": "neither a ytId nor a url"}
+            ]
+        }));
+        assert_eq!(
+            meta.trailers(),
+            [
+                youtube("cdx31ak4KbQ", Some("Inception")),
+                MetaTrailer {
+                    source: TrailerSource::Url(
+                        "https://cdn.example/trailer.mp4".into()
+                    ),
+                    name: Some("1080p".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_trailers_keep_only_trailers() {
+        let meta = meta(serde_json::json!({
+            "trailers": [
+                {"source": "a", "type": "Trailer"},
+                {"source": "b", "type": "Clip"},
+                {"ytId": "c"}
+            ]
+        }));
+        assert_eq!(meta.trailers(), [youtube("a", None), youtube("c", None)]);
+    }
+
+    #[test]
+    fn trailerio_links_are_direct_trailers() {
+        let meta = meta(serde_json::json!({
+            "links": [
+                {"name": "8.8", "category": "imdb", "url": "https://imdb.com/title/tt1375666"},
+                {"trailers": "https://video.fandango.com/inception.mp4", "provider": "Rotten Tomatoes 1080p"}
+            ]
+        }));
+        assert_eq!(
+            meta.trailers(),
+            [MetaTrailer {
+                source: TrailerSource::Url(
+                    "https://video.fandango.com/inception.mp4".into()
+                ),
+                name: Some("Rotten Tomatoes 1080p".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn malformed_trailer_entries_do_not_fail_the_meta() {
+        let meta = meta(serde_json::json!({
+            "trailers": ["not an object", {"source": "a", "type": "Trailer"}],
+            "trailerStreams": "not a list",
+            "links": [42]
+        }));
+        assert_eq!(meta.trailers(), [youtube("a", None)]);
+    }
+
+    #[test]
+    fn episodes_read_their_trailer_streams() {
+        let episode: Episode = serde_json::from_value(serde_json::json!({
+            "id": "tt0903747:1:1",
+            "trailerStreams": [{"ytId": "abc", "title": "Pilot"}]
+        }))
+        .unwrap();
+        assert_eq!(episode.trailers(), [youtube("abc", Some("Pilot"))]);
+    }
+
+    #[test]
+    fn meta_response_accepts_an_empty_body() {
+        // Cinemeta answers 200 `{}` for ids it does not know.
+        for body in ["{}", r#"{"meta": null}"#] {
+            let response: MetaResponse = serde_json::from_str(body)
+                .unwrap_or_else(|e| panic!("{body} should deserialize: {e}"));
+            assert_eq!(
+                serde_json::to_value(&response).unwrap(),
+                serde_json::json!({})
+            );
+        }
+    }
+
+    fn subtitles_path(filename: Option<&str>, video_size: Option<i64>) -> String {
+        SubtitlesEndpoint {
+            media_type: MediaType::Movie,
+            imdb_id: "tt0133093".into(),
+            season: None,
+            episode: None,
+            filename: filename.map(String::from),
+            video_size,
+        }
+        .path()
+    }
+
+    #[test]
+    fn subtitles_path_without_extras_has_no_extra_segment() {
+        assert_eq!(
+            subtitles_path(None, None),
+            "/subtitles/movie/tt0133093.json"
+        );
+        assert_eq!(
+            subtitles_path(Some(""), None),
+            "/subtitles/movie/tt0133093.json"
+        );
+    }
+
+    #[test]
+    fn subtitles_path_sends_size_and_encoded_filename() {
+        assert_eq!(
+            subtitles_path(Some("The Matrix (1999) 1080p&x=1.mkv"), Some(1234)),
+            "/subtitles/movie/tt0133093/videoSize=1234&filename=The%20Matrix%20%281999%29%201080p%26x%3D1.mkv.json"
+        );
+        assert_eq!(
+            subtitles_path(None, Some(1234)),
+            "/subtitles/movie/tt0133093/videoSize=1234.json"
+        );
+    }
 
     #[test]
     fn cached_status_uses_behavior_hint_when_service_status_is_missing() {
@@ -1224,6 +1612,34 @@ mod tests {
     }
 
     #[test]
+    fn release_info_live() {
+        let ri: ReleaseInfo = serde_json::from_str(r#""LIVE""#).unwrap();
+        assert_eq!(ri, ReleaseInfo::Live);
+        let ri: ReleaseInfo = serde_json::from_str(r#"" live ""#).unwrap();
+        assert_eq!(ri, ReleaseInfo::Live);
+    }
+
+    #[test]
+    fn release_info_start_time() {
+        let at = |s: &str| {
+            serde_json::from_value::<ReleaseInfo>(serde_json::Value::String(s.into()))
+                .unwrap()
+        };
+        let expected = ReleaseInfo::StartsAt(
+            "2026-11-29T10:30:00Z"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(at("29 Nov 2026 · 10:30 UTC"), expected);
+        assert_eq!(at("29 Nov 2026 10:30"), expected);
+        assert_eq!(at("2026-11-29T10:30:00Z"), expected);
+        assert_eq!(at("2026-11-29T11:30:00+01:00"), expected);
+        // Years and ranges stay what they were.
+        assert_eq!(at("2016"), ReleaseInfo::Year(2016));
+        assert_eq!(at("2016-"), ReleaseInfo::Ongoing { start: 2016 });
+    }
+
+    #[test]
     fn release_info_integer() {
         let ri: ReleaseInfo = serde_json::from_str("2016").unwrap();
         assert_eq!(ri, ReleaseInfo::Year(2016));
@@ -1251,6 +1667,49 @@ mod tests {
                 start: 2016,
                 end: 2025
             }
+        );
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+
+    /// Manifests list resources this server has never heard of (AIOMetadata
+    /// advertises `watch_state` and `playback`). They must not make the whole
+    /// manifest unreadable.
+    #[test]
+    fn a_manifest_with_unknown_resources_still_parses() {
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "id": "aiometadata",
+            "name": "AIOMetadata",
+            "version": "1.0.0",
+            "resources": [
+                "catalog",
+                "meta",
+                "watch_state",
+                "playback",
+                {"name": "stream", "types": ["movie"]},
+                {"name": "something_new", "types": ["movie"]}
+            ],
+            "types": ["movie", "series"]
+        }))
+        .unwrap();
+        let kinds: Vec<_> = manifest
+            .resources
+            .iter()
+            .map(Resource::resource_type)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ResourceType::Catalog,
+                ResourceType::Meta,
+                ResourceType::Other("watch_state".into()),
+                ResourceType::Other("playback".into()),
+                ResourceType::Stream,
+                ResourceType::Other("something_new".into()),
+            ]
         );
     }
 }

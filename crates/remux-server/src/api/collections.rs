@@ -112,11 +112,11 @@ pub struct CollectionItemsQuery {
 #[get("/collections/{id}/items")]
 pub async fn get_collection_items(
     State(state): State<AppState>,
-    _session: AdminSession,
+    session: AdminSession,
     Path(id): Path<Uuid>,
     Query(q): Query<CollectionItemsQuery>,
 ) -> Result<impl IntoResponse> {
-    let collection = db::Media::get_by_id(
+    let _collection = db::Media::get_by_id(
         &state
             .ctx
             .db,
@@ -157,7 +157,15 @@ pub async fn get_collection_items(
         )
         .await?
         {
-            let mut dto = api::db_media_to_item(media, false);
+            let translations = session
+                .translations(
+                    &state
+                        .ctx
+                        .db,
+                    std::slice::from_ref(&media),
+                )
+                .await;
+            let mut dto = api::db_media_to_item(media, false, &translations);
             dto.playlist_item_id = Some(
                 rel.relation_id
                     .to_string(),
@@ -850,12 +858,14 @@ mod tests {
                 .into(),
             },
             resources: vec![crate::addons::ResourceType::Catalog],
-            types: vec![],
+            types: None,
             enabled: true,
             priority: 0,
             system: false,
             is_default: true,
             http_redirect_stream: false,
+            subtitle_extraction: false,
+            probe_on_scan: false,
             service_filter: vec![],
             created_at: now,
             updated_at: now,

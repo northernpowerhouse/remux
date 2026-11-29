@@ -4,6 +4,7 @@ use crate::{
 };
 use dioxus::prelude::*;
 use gloo_storage::{LocalStorage, Storage};
+use remux_sdks::remux::DefaultWebClient;
 
 #[component]
 pub(crate) fn NavItem(
@@ -94,12 +95,13 @@ pub fn DashboardLayout() -> Element {
 
     let mut sidebar_open = use_signal(|| false);
     let route = use_route::<Route>();
+    let is_iptv = matches!(route, Route::IptvRoute { .. });
 
     let page_title = match route {
         Route::DashboardRoute => "Remux",
         Route::AddonsRoute => "Addons",
         Route::LibraryRoute => "Library",
-        Route::IptvRoute => "IPTV",
+        Route::IptvRoute { .. } => "IPTV",
         Route::StreamingGeneralRoute => "Streaming General",
         Route::StreamingGroupsRoute => "Stream Groups",
         Route::SettingsGeneralRoute => "General",
@@ -115,6 +117,7 @@ pub fn DashboardLayout() -> Element {
         Route::TasksRoute => "Tasks",
         Route::DevicesRoute => "Devices",
         Route::ActivityRoute => "Activity",
+        Route::LogsRoute => "Logs",
         Route::NotFound { .. } => "",
     };
 
@@ -150,12 +153,17 @@ pub fn DashboardLayout() -> Element {
                         active: route == Route::TasksRoute,
                         on_click: move |_| { navigator().push(Route::TasksRoute); sidebar_open.set(false); },
                     }
+                    NavItem {
+                        label: "Logs",
+                        active: route == Route::LogsRoute,
+                        on_click: move |_| { navigator().push(Route::LogsRoute); sidebar_open.set(false); },
+                    }
 
                     div { class: "nav-divider" }
 
                     SidebarGroup {
                         label: "Content",
-                        active: matches!(route, Route::LibraryRoute | Route::IptvRoute),
+                        active: matches!(route, Route::LibraryRoute | Route::IptvRoute { .. }),
                         NavSubItem {
                             label: "Library",
                             active: route == Route::LibraryRoute,
@@ -163,8 +171,13 @@ pub fn DashboardLayout() -> Element {
                         }
                         NavSubItem {
                             label: "IPTV",
-                            active: route == Route::IptvRoute,
-                            on_click: move |_| { navigator().push(Route::IptvRoute); sidebar_open.set(false); },
+                            active: is_iptv,
+                            on_click: move |_| {
+                                if !is_iptv {
+                                    navigator().push(Route::IptvRoute { query: String::new() });
+                                }
+                                sidebar_open.set(false);
+                            },
                         }
                     }
 
@@ -271,11 +284,13 @@ pub fn DashboardLayout() -> Element {
                 }
 
                 div { class: "sidebar-footer",
-                    a {
-                        class: "btn btn-ghost",
-                        style: "width:100%;margin-bottom:8px",
-                        href: "/",
-                        "Jellyfin Web"
+                    for client in DefaultWebClient::ALL {
+                        a {
+                            class: "btn btn-ghost",
+                            style: "width:100%;margin-bottom:8px",
+                            href: client.path(),
+                            "{client.label()}"
+                        }
                     }
                     button {
                         class: "btn btn-ghost",

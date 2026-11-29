@@ -20,17 +20,15 @@ use crate::{AppContext, addons::ResolvedCatalog, db};
 /// automatically for this target, see `setup_logging`) to see per-catalog
 /// timing broken down by phase.
 #[tracing::instrument(level = "debug", target = "remux_server::metadata_refresh", skip_all, fields(catalog = media_id))]
-pub async fn import_catalog_items<S>(
+pub async fn import_catalog_items(
     ctx: &AppContext,
     _catalog: &ResolvedCatalog,
     media_id: &str,
     max: usize,
-    stream: S,
+    stream: crate::addons::CatalogStream,
     progress: &ProgressReporter,
-) -> Result<(HashMap<String, usize>, HashMap<String, usize>)>
-where
-    S: futures::Stream<Item = db::Media> + Unpin,
-{
+) -> Result<(HashMap<String, usize>, HashMap<String, usize>)> {
+    let completeness = stream.completeness();
     // Stop pulling from the underlying paginated stream once we have enough items.
     // Without this, the stream fetches ALL pages until empty even when max=50.
     //
@@ -92,6 +90,7 @@ where
                     | db::MediaKind::Series
                     | db::MediaKind::Artist
                     | db::MediaKind::TvChannel
+                    | db::MediaKind::TvProgram
                     | db::MediaKind::Album
                     | db::MediaKind::Track
                     | db::MediaKind::Playlist
@@ -181,6 +180,7 @@ where
         // they actually appeared in the catalog.
         let mut item_weights: Vec<(Uuid, i64)> = items
             .iter()
+            .filter(|item| item.kind != db::MediaKind::TvProgram)
             .map(|item| {
                 let w = catalog_position;
                 catalog_position += 1;
@@ -192,6 +192,13 @@ where
         let (new_items, existing_items): (Vec<db::Media>, Vec<db::Media>) = items
             .into_iter()
             .partition(|m| !existing_ids.contains(&m.id));
+        let new_item_kinds: Vec<db::MediaKind> = new_items
+            .iter()
+            .map(|item| {
+                item.kind
+                    .clone()
+            })
+            .collect();
 
         debug!(
             catalog = media_id,
@@ -213,17 +220,72 @@ where
         // so anything keyed on them (catalog membership rows below, the
         // stale-member diff, series reconciliation) must be remapped through
         // this or it silently targets a row that was never written.
-        let id_remap = match ctx
+        // Rows that point at a parent in the same chunk (a scheduled Stremio
+        // listing's program under its channel, local music's albums under their
+        // artist and tracks under their album) are persisted after it, so the
+        // parent foreign key is valid; `process_meta_batch` otherwise runs items
+        // concurrently. Each stage remaps its parent ids, since a parent can
+        // adopt an existing row's id.
+        let is_child = |item: &db::Media| {
+            item.parent_id
+                .is_some()
+                && matches!(
+                    item.kind,
+                    db::MediaKind::TvProgram
+                        | db::MediaKind::Album
+                        | db::MediaKind::Track
+                )
+        };
+        let (children, new_roots): (Vec<db::Media>, Vec<db::Media>) = new_items
+            .into_iter()
+            .partition(is_child);
+        let (tracks, albums_and_programs): (Vec<db::Media>, Vec<db::Media>) = children
+            .into_iter()
+            .partition(|item| item.kind == db::MediaKind::Track);
+        let mut id_remap = match ctx
             .addons
-            .process_meta_batch(new_items.clone(), ctx, true, None)
+            .process_meta_batch(new_roots, ctx, true, None)
             .await
         {
             Ok(map) => map,
             Err(e) => {
-                error!(catalog = media_id, error = %e, "failed to process new items chunk");
+                error!(catalog = media_id, error = %e, "failed to process new catalog roots chunk");
                 continue;
             }
         };
+        let mut failed = false;
+        for (stage, label) in [
+            (albums_and_programs, "albums and programs"),
+            (tracks, "tracks"),
+        ] {
+            let mut stage = stage;
+            for item in &mut stage {
+                for parent in [&mut item.parent_id, &mut item.grandparent_id] {
+                    if let Some(id) = *parent {
+                        *parent = Some(
+                            *id_remap
+                                .get(&id)
+                                .unwrap_or(&id),
+                        );
+                    }
+                }
+            }
+            match ctx
+                .addons
+                .process_meta_batch(stage, ctx, true, None)
+                .await
+            {
+                Ok(stage_remap) => id_remap.extend(stage_remap),
+                Err(e) => {
+                    error!(catalog = media_id, error = %e, "failed to process new catalog {label} chunk");
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed {
+            continue;
+        }
         let remap = |id: Uuid| {
             id_remap
                 .get(&id)
@@ -242,20 +304,23 @@ where
             db::reconcile_series_played_state(&ctx.db, remap(id)).await;
         }
 
-        // Re-upsert already-known TV channels too (skipping the metadata-fetch step
+        // Re-upsert already-known live-TV rows too (skipping the metadata-fetch step
         // `process_meta_batch` does for new items — a no-op for this kind anyway).
         // Without this, a channel's `updated_at` is frozen from its first import, so
         // the stale-channel prune in `prune_stale_iptv_channels` would treat every
-        // still-present channel as stale and delete it. Other kinds (movie/series/
+        // still-present channel or program as stale and delete it. Other kinds (movie/series/
         // etc.) deliberately skip this to avoid re-running their (real) metadata fetch.
-        let existing_tv_channels: Vec<db::Media> = existing_items
+        let existing_live_tv: Vec<db::Media> = existing_items
             .iter()
-            .filter(|m| m.kind == db::MediaKind::TvChannel)
+            .filter(|m| {
+                m.kind
+                    .is_live_tv()
+            })
             .cloned()
             .collect();
-        if !existing_tv_channels.is_empty() {
-            if let Err(e) = db::Media::upsert(&ctx.db, &existing_tv_channels).await {
-                warn!(catalog = media_id, error = %e, "failed to refresh existing tv channels");
+        if !existing_live_tv.is_empty() {
+            if let Err(e) = db::Media::upsert(&ctx.db, &existing_live_tv).await {
+                warn!(catalog = media_id, error = %e, "failed to refresh existing live TV rows");
             }
         }
 
@@ -349,13 +414,19 @@ where
             }
 
             if !catalog_tags.is_empty() {
-                let tag_rows: Vec<(Uuid, &String)> = new_items
+                let tag_rows: Vec<(Uuid, &String)> = item_weights
                     .iter()
-                    .chain(existing_items.iter())
-                    .flat_map(|item| {
+                    .map(|(item_id, _)| item_id)
+                    .chain(
+                        existing_items
+                            .iter()
+                            .filter(|item| item.kind != db::MediaKind::TvProgram)
+                            .map(|item| &item.id),
+                    )
+                    .flat_map(|item_id| {
                         catalog_tags
                             .iter()
-                            .map(move |tag| (item.id, tag))
+                            .map(move |tag| (*item_id, tag))
                     })
                     .collect();
 
@@ -383,23 +454,21 @@ where
         .instrument(debug_span!(target: "remux_server::metadata_refresh", "write_relations"))
         .await;
 
-        for item in new_items.iter() {
+        for kind in &new_item_kinds {
             *new_counts
-                .entry(
-                    item.kind
-                        .to_string(),
-                )
+                .entry(kind.to_string())
                 .or_insert(0) += 1;
         }
-        for item in new_items
+        for kind in new_item_kinds
             .iter()
-            .chain(existing_items.iter())
+            .chain(
+                existing_items
+                    .iter()
+                    .map(|item| &item.kind),
+            )
         {
             *counts
-                .entry(
-                    item.kind
-                        .to_string(),
-                )
+                .entry(kind.to_string())
                 .or_insert(0) += 1;
         }
         total = counts
@@ -411,7 +480,17 @@ where
     }
 
     // Remove items that were in this catalog before but weren't returned this run.
-    if collection_id != Uuid::nil() && !imported_ids.is_empty() {
+    //
+    // Skipped when the source stopped on an unexpected failure: what was
+    // imported is then only part of the catalog, and removing everything not
+    // in it would drop members that merely sat on the pages that failed.
+    if !completeness.is_complete() {
+        warn!(
+            catalog = media_id,
+            imported = imported_ids.len(),
+            "catalog import was incomplete, keeping existing catalog members"
+        );
+    } else if collection_id != Uuid::nil() && !imported_ids.is_empty() {
         let existing_members: Vec<Uuid> = sqlx::query_scalar(
             "SELECT right_media_id FROM media_relations WHERE left_media_id = ? AND role = 'catalog'",
         )
@@ -457,6 +536,11 @@ where
     Ok((counts, new_counts))
 }
 
+/// Every collection that has catalog members. Served by the partial index
+/// `idx_media_relations_catalog`, so it reads the catalog rows only.
+const CATALOG_COLLECTIONS_SQL: &str =
+    "SELECT DISTINCT left_media_id FROM media_relations WHERE role = 'catalog'";
+
 /// Delete rows from `media_relations` (role='catalog') whose left_media_id is in
 /// `domain_collection_ids` (every catalog — enabled or disabled — belonging to the
 /// addons this caller is responsible for) but not in `valid_collection_ids` (the
@@ -474,11 +558,9 @@ pub async fn remove_stale_catalog_memberships(
     valid_collection_ids: &HashSet<Uuid>,
     domain_collection_ids: &HashSet<Uuid>,
 ) {
-    let existing: Vec<Uuid> = match sqlx::query_scalar(
-        "SELECT DISTINCT left_media_id FROM media_relations WHERE role = 'catalog'",
-    )
-    .fetch_all(db)
-    .await
+    let existing: Vec<Uuid> = match sqlx::query_scalar(CATALOG_COLLECTIONS_SQL)
+        .fetch_all(db)
+        .await
     {
         Ok(v) => v,
         Err(e) => {
@@ -688,7 +770,7 @@ mod tests {
                 &catalog,
                 &catalog.catalog_id,
                 10,
-                futures::stream::iter([stub]),
+                crate::addons::CatalogStream::complete(futures::stream::iter([stub])),
                 &progress,
             )
             .await
@@ -732,7 +814,7 @@ mod tests {
             &catalog,
             &catalog.catalog_id,
             10,
-            futures::stream::iter([fresh]),
+            crate::addons::CatalogStream::complete(futures::stream::iter([fresh])),
             &progress,
         )
         .await
@@ -740,5 +822,296 @@ mod tests {
         assert_eq!(new_counts.get(&db::MediaKind::Series.to_string()), Some(&1));
         let members: Vec<Uuid> = sqlx::query_scalar("SELECT right_media_id FROM media_relations WHERE left_media_id = ? AND role = 'catalog'").bind(collection_id).fetch_all(&ctx.db).await.unwrap();
         assert_eq!(members, vec![fresh_id]);
+    }
+
+    /// A catalog stream that stopped on an unexpected failure only holds part of
+    /// the catalog, so the members it didn't return must be kept. A complete
+    /// stream that legitimately shrank still removes them.
+    #[tokio::test]
+    async fn incomplete_catalog_import_keeps_unseen_members() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let addon_id = Uuid::new_v4();
+        let collection_id = Uuid::new_v5(&addon_id, b"test");
+        let catalog = ResolvedCatalog {
+            provider_catalog_id: "test".into(),
+            catalog_id: format!("addon:{addon_id}:test"),
+            collection_id,
+            name: "Test".into(),
+            media_kind: Some(db::MediaKind::Series),
+            collection_media_kind: None,
+            enabled: true,
+            max_items: None,
+            tags: vec![],
+        };
+        db::Media {
+            id: collection_id,
+            kind: db::MediaKind::Collection,
+            title: "Test".into(),
+            ..Default::default()
+        }
+        .save(&ctx.db)
+        .await
+        .unwrap();
+        let series = |n: i64| db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Series,
+            title: format!("Series {n}"),
+            external_ids: db::ExternalIds {
+                tmdb: Some(n),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let progress = ProgressReporter::new(Default::default());
+        let members = || async {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT right_media_id FROM media_relations WHERE left_media_id = ? AND role = 'catalog'",
+            )
+            .bind(collection_id)
+            .fetch_all(&ctx.db)
+            .await
+            .unwrap()
+            .len()
+        };
+        let import = |items: Vec<db::Media>, incomplete: bool| {
+            let completeness = crate::addons::CatalogCompleteness::default();
+            if incomplete {
+                completeness.mark_incomplete();
+            }
+            let stream = crate::addons::CatalogStream::new(
+                Box::pin(futures::stream::iter(items)),
+                completeness,
+            );
+            let (catalog, progress) = (&catalog, &progress);
+            async move {
+                import_catalog_items(
+                    ctx,
+                    catalog,
+                    &catalog.catalog_id,
+                    100,
+                    stream,
+                    progress,
+                )
+                .await
+                .unwrap();
+            }
+        };
+
+        import(
+            (1..=4)
+                .map(series)
+                .collect(),
+            false,
+        )
+        .await;
+        assert_eq!(members().await, 4);
+
+        // Only the first page came back before a failure.
+        import(
+            (1..=2)
+                .map(series)
+                .collect(),
+            true,
+        )
+        .await;
+        assert_eq!(
+            members().await,
+            4,
+            "an incomplete run must not remove members"
+        );
+
+        // A later complete run that really is smaller does remove them.
+        import(
+            (1..=2)
+                .map(series)
+                .collect(),
+            false,
+        )
+        .await;
+        assert_eq!(members().await, 2);
+    }
+
+    /// Local music emits an artist, its albums and their tracks in one chunk.
+    /// `process_meta_batch` runs items concurrently, so children must be saved
+    /// after their parents or the parent foreign key rejects them.
+    #[tokio::test]
+    async fn catalog_import_saves_music_parents_before_children() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let addon_id = Uuid::new_v4();
+        let collection_id = Uuid::new_v5(&addon_id, b"music");
+        let catalog = ResolvedCatalog {
+            provider_catalog_id: "music".into(),
+            catalog_id: format!("addon:{addon_id}:music"),
+            collection_id,
+            name: "Music".into(),
+            media_kind: Some(db::MediaKind::Track),
+            collection_media_kind: None,
+            enabled: true,
+            max_items: None,
+            tags: vec![],
+        };
+        let mut collection = db::Media {
+            id: collection_id,
+            kind: db::MediaKind::Collection,
+            title: "Music".into(),
+            ..Default::default()
+        };
+        collection
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let custom = |key: &str| db::ExternalIds {
+            custom_stremio_id: Some(key.to_string()),
+            ..Default::default()
+        };
+        let artist = db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Artist,
+            title: "Artist".into(),
+            external_ids: custom("test:artist"),
+            ..Default::default()
+        };
+        let albums: Vec<db::Media> = (0..3)
+            .map(|i| db::Media {
+                id: Uuid::new_v4(),
+                kind: db::MediaKind::Album,
+                title: format!("Album {i}"),
+                parent_id: Some(artist.id),
+                grandparent_id: Some(artist.id),
+                external_ids: custom(&format!("test:album:{i}")),
+                ..Default::default()
+            })
+            .collect();
+        let tracks: Vec<db::Media> = albums
+            .iter()
+            .flat_map(|album| {
+                (0..3).map(move |i| db::Media {
+                    id: Uuid::new_v4(),
+                    kind: db::MediaKind::Track,
+                    title: format!("{} Track {i}", album.title),
+                    parent_id: Some(album.id),
+                    grandparent_id: album.parent_id,
+                    external_ids: custom(&format!("test:track:{}:{i}", album.title)),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        // Children first on purpose: the import must not depend on stream order.
+        let items: Vec<db::Media> = tracks
+            .iter()
+            .chain(albums.iter())
+            .chain(std::iter::once(&artist))
+            .cloned()
+            .collect();
+
+        let progress = ProgressReporter::new(Default::default());
+        import_catalog_items(
+            ctx,
+            &catalog,
+            &catalog.catalog_id,
+            100,
+            crate::addons::CatalogStream::complete(futures::stream::iter(items)),
+            &progress,
+        )
+        .await
+        .unwrap();
+
+        let count = |kind: &'static str| {
+            let db = ctx
+                .db
+                .clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM media WHERE CAST(kind AS TEXT) = ?",
+                )
+                .bind(kind)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(count("artist").await, 1);
+        assert_eq!(count("album").await, 3);
+        assert_eq!(count("track").await, 9);
+        let orphans: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media t WHERE CAST(t.kind AS TEXT) = 'track' \
+             AND (t.parent_id IS NULL OR NOT EXISTS (SELECT 1 FROM media a WHERE a.id = t.parent_id))",
+        )
+        .fetch_one(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(orphans, 0, "every track must link to a saved album");
+    }
+
+    /// Listing the collections that have catalog members runs on every catalog
+    /// import. Without an index on the role it walked all of uniq_media_relation:
+    /// 11-24 s on a 3.5M-row media_relations to return 56 collection ids.
+    #[tokio::test]
+    async fn catalog_collections_lookup_reads_only_catalog_rows() {
+        use sqlx::Row;
+
+        let db = crate::db::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        crate::db::migrate(&db)
+            .await
+            .unwrap();
+        // Check the plan both without statistics and with statistics shaped
+        // like a large library, where catalog rows are a tiny share.
+        for stats in [false, true] {
+            if stats {
+                sqlx::query("ANALYZE")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                sqlx::query("DELETE FROM sqlite_stat1 WHERE tbl = 'media_relations'")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                for (idx, stat) in [
+                    ("idx_media_relations_catalog", "23000 411 1"),
+                    ("idx_media_relations_right_left", "3493000 1 1"),
+                    ("uniq_media_relation", "3493000 61281 1 1"),
+                    ("sqlite_autoindex_media_relations_1", "3493000 1"),
+                ] {
+                    sqlx::query(
+                        "INSERT INTO sqlite_stat1 (tbl, idx, stat) VALUES ('media_relations', ?, ?)",
+                    )
+                    .bind(idx)
+                    .bind(stat)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                }
+                sqlx::query("ANALYZE sqlite_schema")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+            let plan =
+                sqlx::query(&format!("EXPLAIN QUERY PLAN {CATALOG_COLLECTIONS_SQL}"))
+                    .fetch_all(&db)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.get::<String, _>(3))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+            assert!(
+                plan.contains("USING COVERING INDEX idx_media_relations_catalog"),
+                "catalog lookup must read the catalog index (stats: {stats}); plan: {plan}"
+            );
+            assert!(
+                !plan.contains("uniq_media_relation"),
+                "catalog lookup must not walk every relation (stats: {stats}); plan: {plan}"
+            );
+        }
     }
 }
