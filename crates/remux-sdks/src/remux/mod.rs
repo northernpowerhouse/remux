@@ -4112,6 +4112,7 @@ pub struct CollectionImageConfig {
 
 #[dto]
 pub struct RemuxInfo {
+    pub fixture_id: Option<String>,
     pub collection_kind: Option<RemuxCollectionKind>,
     pub collection_media_kind: Option<MediaKind>,
     pub collection_max_items: Option<i64>,

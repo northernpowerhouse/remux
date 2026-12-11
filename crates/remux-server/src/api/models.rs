@@ -949,6 +949,10 @@ pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
                 }),
         ),
         remux: Some(RemuxInfo {
+            fixture_id: media
+                .external_ids
+                .dispatcharr_recording_fixture_id
+                .clone(),
             collection_kind: media
                 .collection_kind
                 .as_ref()
@@ -1163,6 +1167,13 @@ pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
     }
 
     if media.kind == db::MediaKind::TvProgram {
+        item.episode_title = media
+            .external_ids
+            .dispatcharr_program_subtitle
+            .clone();
+        item.is_repeat = media
+            .external_ids
+            .dispatcharr_program_is_repeat;
         item.channel_id = media.parent_id;
         item.channel_name = media
             .parent
@@ -1200,6 +1211,31 @@ pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
         item.can_download = Some(false);
         item.lock_data = Some(false);
         item.is_place_holder = Some(false);
+        item.channel_id = media.parent_id;
+        item.program_id = media
+            .external_ids
+            .dispatcharr_recording_program_id
+            .map(|id| {
+                id.simple()
+                    .to_string()
+            });
+        item.timer_id = media
+            .external_ids
+            .iptv_source_id
+            .as_deref()
+            .and_then(|source| uuid::Uuid::parse_str(source).ok())
+            .zip(
+                media
+                    .external_ids
+                    .dispatcharr_recording_id,
+            )
+            .map(|(addon_id, recording_id)| {
+                crate::services::dvr_service::TimerId {
+                    addon_id,
+                    recording_id,
+                }
+                .to_string()
+            });
 
         let run_time_ticks = media
             .runtime

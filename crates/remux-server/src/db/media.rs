@@ -1001,8 +1001,15 @@ pub struct ExternalIds {
     pub iptv_group: Option<String>,
     /// Dispatcharr's id of a synced recording.
     pub dispatcharr_recording_id: Option<i64>,
+    /// Synced guide item associated with a Dispatcharr recording.
+    pub dispatcharr_recording_program_id: Option<Uuid>,
+    pub dispatcharr_recording_fixture_id: Option<String>,
     /// Dispatcharr's id of a guide programme (`dispatcharr::program_key`).
     pub dispatcharr_program_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatcharr_program_subtitle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatcharr_program_is_repeat: Option<bool>,
     /// Raw addon-specific ID for content that has no IMDB/TMDB/TVDB equivalent.
     /// Derived from the Stremio `meta.id` when no known provider prefix matches.
     pub custom_stremio_id: Option<String>,
