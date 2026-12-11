@@ -20,6 +20,8 @@ const SQL_BIND_CHUNK: usize = 500;
 /// cannot delete a recording a newer, concurrent snapshot just inserted.
 static SYNC_RECORDINGS_LOCKS: crate::keyed_lock::KeyedLock<Uuid> =
     crate::keyed_lock::KeyedLock::new();
+static CREATE_TIMER_LOCKS: crate::keyed_lock::KeyedLock<String> =
+    crate::keyed_lock::KeyedLock::new();
 
 #[derive(Debug, Clone)]
 pub struct DvrConfig {
@@ -399,6 +401,9 @@ impl DvrService {
         ctx: &AppContext,
         req: CreateTimerRequest,
     ) -> Result<TimerInfoDto> {
+        let fixture_id = req
+            .remux
+            .and_then(|remux| remux.fixture_id);
         let mut program_properties = None;
         let (channel_uuid, mut start, mut end) = if let Some(pid) = req.program_id {
             let program = db::Media::get_by_id(&ctx.db, &pid)
@@ -431,6 +436,7 @@ impl DvrService {
                     .map(dispatcharr::program_key_value),
                 "title": req.name.as_deref().unwrap_or(&program.title),
                 "description": program.description,
+                "sub_title": program.external_ids.dispatcharr_program_subtitle,
                 "start_time": start.to_rfc3339(),
                 "end_time": end.to_rfc3339(),
             }));
@@ -451,6 +457,15 @@ impl DvrService {
         // manual window only carries the client's name, as a plain `title`;
         // Dispatcharr fills the programme from its guide once it starts.
         let mut custom_properties = serde_json::Map::new();
+        if let Some(id) = &fixture_id {
+            custom_properties
+                .insert(dispatcharr_dvr::FIXTURE_KEY.into(), serde_json::json!(id));
+        }
+        let program_key = program_properties
+            .as_ref()
+            .and_then(|p| p.get("id"))
+            .and_then(dispatcharr::program_key);
+        let program_start = start;
         if let Some(program) = program_properties {
             custom_properties.insert("program".into(), program);
         } else if let Some(name) = &req.name {
@@ -476,17 +491,67 @@ impl DvrService {
         let channel_id = Self::resolve_channel_int(&cfg, channel_uuid)
             .await?
             .context("channel not found on Dispatcharr")?;
-        let rec = dispatcharr_dvr::schedule_recording(
-            &dispatcharr::CLIENT,
-            &cfg.base_url,
-            &cfg.api_key,
-            channel_id,
-            start,
-            end,
-            &serde_json::Value::Object(custom_properties),
-        )
-        .await?;
-        let mut timer = timer_from_recording(cfg.addon_id, &rec);
+        let mut timer = {
+            let addon_id = cfg.addon_id;
+            let rec = tokio::spawn(async move {
+                let client = &dispatcharr::CLIENT;
+                let properties = serde_json::Value::Object(custom_properties);
+                let schedule = || {
+                    dispatcharr_dvr::schedule_recording(
+                        client,
+                        &cfg.base_url,
+                        &cfg.api_key,
+                        channel_id,
+                        start,
+                        end,
+                        &properties,
+                    )
+                };
+                if fixture_id.is_none() && program_key.is_none() {
+                    return schedule().await;
+                }
+                // Keep the recorder lookup and write together even if the HTTP caller disconnects.
+                let _lock = CREATE_TIMER_LOCKS
+                    .lock(
+                        cfg.base_url
+                            .clone(),
+                    )
+                    .await;
+                let find_existing = || async {
+                    Ok::<_, anyhow::Error>(
+                        dispatcharr_dvr::list_recordings(
+                            client,
+                            &cfg.base_url,
+                            &cfg.api_key,
+                        )
+                        .await?
+                        .into_iter()
+                        .find(|recording| {
+                            existing_booking(
+                                recording,
+                                fixture_id.as_deref(),
+                                channel_id,
+                                program_key.as_deref(),
+                                program_start,
+                            )
+                        }),
+                    )
+                };
+                if let Some(existing) = find_existing().await? {
+                    return Ok(existing);
+                }
+                match schedule().await {
+                    Ok(recording) => Ok(recording),
+                    Err(error) => find_existing()
+                        .await
+                        .ok()
+                        .flatten()
+                        .ok_or(error),
+                }
+            })
+            .await??;
+            timer_from_recording(addon_id, &rec)
+        };
         link_programs(&ctx.db, std::slice::from_mut(&mut timer)).await?;
         Ok(timer)
     }
@@ -1213,6 +1278,35 @@ impl DvrService {
     }
 }
 
+fn existing_booking(
+    recording: &dispatcharr_dvr::DispatcharrRecording,
+    fixture_id: Option<&str>,
+    channel_id: i64,
+    program_key: Option<&str>,
+    program_start: DateTime<Utc>,
+) -> bool {
+    let status = recording.status();
+    if let Some(fixture_id) = fixture_id {
+        if let Some(saved_fixture) = recording.fixture_id() {
+            return saved_fixture == fixture_id
+                && (status.is_timer()
+                    || status
+                        == dispatcharr_dvr::DispatcharrRecordingStatus::Completed);
+        }
+    }
+    status.is_timer()
+        && recording.channel == channel_id
+        && program_key.is_some_and(|key| {
+            recording
+                .program_key()
+                .as_deref()
+                == Some(key)
+        })
+        && recording
+            .program_window()
+            .is_some_and(|(start, _)| start == program_start)
+}
+
 /// Which timers a `/livetv/timers` query asks for.
 #[derive(Debug, Default, Clone)]
 pub struct TimersFilter {
@@ -1532,6 +1626,11 @@ fn timer_from_recording(
                 )
             }),
         dispatcharr_program_id: rec.program_key(),
+        remux: rec
+            .fixture_id()
+            .map(|id| TimerRemux {
+                fixture_id: Some(id.to_owned()),
+            }),
     }
 }
 
@@ -1713,6 +1812,15 @@ pub struct TimerInfoDto {
     /// Dispatcharr's id of the programme being recorded, for `link_programs`.
     #[serde(skip)]
     pub dispatcharr_program_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remux: Option<TimerRemux>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct TimerRemux {
+    #[serde(alias = "fixtureId")]
+    pub fixture_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1757,6 +1865,45 @@ pub struct CreateTimerRequest {
     pub pre_padding_seconds: i32,
     #[serde(default)]
     pub post_padding_seconds: i32,
+    #[serde(rename = "remux", alias = "Remux")]
+    pub remux: Option<TimerRemux>,
+}
+
+impl CreateTimerRequest {
+    pub fn validate_fixture(&self) -> axum_anyhow::ApiResult<()> {
+        use crate::OptionExt;
+
+        let Some(id) = self
+            .remux
+            .as_ref()
+            .and_then(|remux| {
+                remux
+                    .fixture_id
+                    .as_deref()
+            })
+        else {
+            return Ok(());
+        };
+        let valid = id.len() <= 128
+            && id
+                .split_once(':')
+                .is_some_and(|(provider, event)| {
+                    !provider.is_empty()
+                        && !event.is_empty()
+                        && id
+                            .bytes()
+                            .all(|c| {
+                                c.is_ascii_alphanumeric()
+                                    || matches!(c, b':' | b'-' | b'_' | b'.')
+                            })
+                });
+        valid
+            .then_some(())
+            .context_bad_request("Remux.FixtureId must be a namespaced event ID")?;
+        self.program_id
+            .context_bad_request("Remux.FixtureId requires ProgramId")?;
+        Ok(())
+    }
 }
 
 /// An edit to a series timer, in `SeriesTimerInfoDto`'s shape. Only
@@ -2709,6 +2856,7 @@ mod tests {
         .await
         .unwrap();
         env.channels();
+        env.json(GET, "/api/channels/recordings/", json!([]));
         let post = env
             .mock
             .mock(|when, then| {
@@ -2745,6 +2893,56 @@ mod tests {
         .await
         .unwrap();
         post.assert();
+    }
+
+    #[test]
+    fn fixture_booking_follows_the_event_and_ordinary_booking_follows_the_airing() {
+        let record = |fixture: Option<&str>, status: &str| {
+            serde_json::from_value::<dispatcharr_dvr::DispatcharrRecording>(rec_json_with(
+                7, 42, json!({
+                    "status": status,
+                    "remux_fixture_id": fixture,
+                    "program": {"id": 70, "start_time": "2026-09-15T20:00:00Z", "end_time": "2026-09-15T21:00:00Z"},
+                }),
+            )).unwrap()
+        };
+        let kickoff = DateTime::parse_from_rfc3339("2026-09-15T20:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let event = record(Some("espn:123"), "completed");
+        assert!(existing_booking(
+            &event,
+            Some("espn:123"),
+            99,
+            Some("80"),
+            kickoff
+        ));
+        assert!(!existing_booking(
+            &event,
+            Some("espn:456"),
+            42,
+            Some("70"),
+            kickoff
+        ));
+        assert!(!existing_booking(&event, None, 42, Some("70"), kickoff));
+        assert!(!existing_booking(
+            &record(Some("espn:123"), "failed"),
+            Some("espn:123"),
+            42,
+            Some("70"),
+            kickoff
+        ));
+        let ordinary = record(None, "recording");
+        assert!(existing_booking(&ordinary, None, 42, Some("70"), kickoff));
+        assert!(!existing_booking(&ordinary, None, 99, Some("70"), kickoff));
+        assert!(!existing_booking(
+            &ordinary,
+            None,
+            42,
+            Some("70"),
+            kickoff + Duration::hours(1)
+        ));
+        assert!(!existing_booking(&ordinary, None, 42, None, kickoff));
     }
 
     #[tokio::test]

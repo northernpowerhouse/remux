@@ -949,6 +949,10 @@ pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
                 }),
         ),
         remux: Some(RemuxInfo {
+            fixture_id: media
+                .external_ids
+                .dispatcharr_recording_fixture_id
+                .clone(),
             collection_kind: media
                 .collection_kind
                 .as_ref()

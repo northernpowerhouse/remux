@@ -719,6 +719,9 @@ pub(crate) fn recording_to_media(
         external_ids: db::ExternalIds {
             iptv_source_id: Some(source_id.to_owned()),
             dispatcharr_recording_id: Some(rec.id),
+            dispatcharr_recording_fixture_id: rec
+                .fixture_id()
+                .map(str::to_owned),
             dispatcharr_recording_program_id: rec
                 .program_start_and_title()
                 .map(|(start, title)| program_media_id(channel_id, start, title)),
