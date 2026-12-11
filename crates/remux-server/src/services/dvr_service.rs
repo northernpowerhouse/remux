@@ -537,8 +537,11 @@ impl DvrService {
                         }),
                     )
                 };
-                if let Some(existing) = find_existing().await? {
-                    return Ok(existing);
+                match find_existing().await {
+                    Ok(Some(existing)) => return Ok(existing),
+                    Ok(None) => {}
+                    Err(error) if fixture_id.is_some() => return Err(error),
+                    Err(_) => return schedule().await,
                 }
                 match schedule().await {
                     Ok(recording) => Ok(recording),
