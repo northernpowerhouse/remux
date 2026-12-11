@@ -66,6 +66,9 @@ scheduled, active, or completed recording, even if another guide airing is
 selected. A normal guide booking can omit the fixture ID. Manual time-window
 recordings continue to use `ChannelId`, `StartDate`, and `EndDate`.
 
+See the [DVR validation walkthrough](docs/dispatcharr-dvr-validation.md) for
+checking a live fixture and an ordinary TV recording.
+
 
 ## Quick Start
 
