@@ -259,6 +259,8 @@ pub(crate) struct DispatcharrProgram {
     #[serde(default)]
     pub sub_title: Option<String>,
     #[serde(default)]
+    pub custom_properties: serde_json::Value,
+    #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
     pub tvg_id: Option<String>,
@@ -688,6 +690,8 @@ pub(crate) fn recording_to_media(
     source_id: &str,
 ) -> db::Media {
     let id = recording_media_id(addon_id, rec.id);
+    let channel_id =
+        Uuid::new_v5(&addon_id, format!("channel:{}", rec.channel).as_bytes());
     db::Media {
         id,
         title: rec
@@ -711,13 +715,13 @@ pub(crate) fn recording_to_media(
                 .num_seconds()
                 .max(0),
         ),
-        parent_id: Some(Uuid::new_v5(
-            &addon_id,
-            format!("channel:{}", rec.channel).as_bytes(),
-        )),
+        parent_id: Some(channel_id),
         external_ids: db::ExternalIds {
             iptv_source_id: Some(source_id.to_owned()),
             dispatcharr_recording_id: Some(rec.id),
+            dispatcharr_recording_program_id: rec
+                .program_start_and_title()
+                .map(|(start, title)| program_media_id(channel_id, start, title)),
             ..Default::default()
         },
         enabled: true,
@@ -943,7 +947,11 @@ mod tests {
             "end_time": "2026-09-15T21:30:00Z",
             "custom_properties": {
                 "status": "completed",
-                "program": { "title": "Match of the Day", "description": "Highlights." }
+                "program": {
+                    "title": "Match of the Day", "description": "Highlights.",
+                    "start_time": "2026-09-15T20:00:00Z",
+                    "end_time": "2026-09-15T21:30:00Z"
+                }
             }
         }))
     }
@@ -1247,7 +1255,13 @@ mod tests {
 
     #[test]
     fn recording_to_media_maps_fields() {
-        let m = recording_to_media(&sample_recording(), ADDON, "src");
+        let m = recording_to_media(
+            &sample_recording(),
+            ADDON,
+            &ADDON
+                .simple()
+                .to_string(),
+        );
         assert_eq!(m.id, Uuid::new_v5(&ADDON, b"recording:5"));
         assert_eq!(m.kind, db::MediaKind::Recording);
         assert_eq!(m.title, "Match of the Day");
@@ -1272,6 +1286,22 @@ mod tests {
         // The FK only holds if both sides derive the channel id the same way.
         let ch = channel(json!({ "id": 42, "uuid": "u", "name": "BBC One" }));
         assert_eq!(m.parent_id, Some(channel_to_media(&ch, ADDON, "src").id));
+        let dto = crate::api::db_media_to_item(m, true);
+        let channel_id = channel_to_media(&ch, ADDON, "src").id;
+        assert_eq!(dto.channel_id, Some(channel_id));
+        assert_eq!(dto.timer_id, Some(format!("{}:5", ADDON.simple())));
+        assert_eq!(
+            dto.program_id,
+            Some(
+                program_media_id(
+                    channel_id,
+                    ts("2026-09-15T20:00:00Z"),
+                    "Match of the Day"
+                )
+                .simple()
+                .to_string()
+            )
+        );
 
         // Unnamed, and ending before it starts.
         let odd = recording(json!({

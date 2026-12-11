@@ -275,6 +275,11 @@ fn program_rows(
                     .id
                     .as_ref()
                     .and_then(crate::addons::dispatcharr::program_key),
+                dispatcharr_program_subtitle: prog
+                    .sub_title
+                    .clone(),
+                dispatcharr_program_is_repeat:
+                    prog.custom_properties["previously_shown"].as_bool(),
                 ..Default::default()
             },
             ..Default::default()
@@ -691,6 +696,9 @@ mod tests {
             "start_time": "2026-09-15T20:00:00Z",
             "end_time": "2026-09-15T21:00:00Z",
             "title": "News", "tvg_id": "BBC1.uk",
+            "sub_title": "Evening edition",
+            "description": "The latest headlines.",
+            "custom_properties": { "previously_shown": true },
         }))
         .unwrap();
         let rows = program_rows(&prog, &[uuid::Uuid::from_u128(1)], "src");
@@ -708,6 +716,13 @@ mod tests {
                 .as_deref(),
             Some("src")
         );
+        let dto = crate::api::db_media_to_item(rows[0].clone(), true);
+        assert_eq!(
+            dto.episode_title
+                .as_deref(),
+            Some("Evening edition")
+        );
+        assert_eq!(dto.is_repeat, Some(true));
     }
 
     async fn test_db() -> sqlx::SqlitePool {
