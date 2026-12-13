@@ -682,6 +682,7 @@ pub async fn livetv_create_timer(
     _session: LiveTvManagementSession,
     Json(body): Json<CreateTimerRequest>,
 ) -> Result<impl IntoResponse> {
+    body.validate_fixture()?;
     let created = DvrService::create_timer(&state.ctx, body).await;
     DvrService::invalidate_program_timers();
     created?;

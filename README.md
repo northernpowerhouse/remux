@@ -50,6 +50,25 @@ Remux is a Jellyfin-compatible media server that brings Stremio add-ons, local f
 
 - **IPTV Support**
 
+### Dispatcharr DVR API
+
+Book a guide airing with `POST /LiveTv/Timers`. The optional
+`Remux.FixtureId` is an event provider and ID joined with `:`, for example:
+
+```json
+{"ProgramId":"<guide-item-id>","Remux":{"FixtureId":"example:1234"}}
+```
+
+Remux stores this ID on the Dispatcharr recording and exposes it as
+`Remux.FixtureId` on the timer and completed recording. Repeated bookings
+for the same fixture on one configured Dispatcharr backend reuse its
+scheduled, active, or completed recording, even if another guide airing is
+selected. A normal guide booking can omit the fixture ID. Manual time-window
+recordings continue to use `ChannelId`, `StartDate`, and `EndDate`.
+
+See the [DVR validation walkthrough](docs/dispatcharr-dvr-validation.md) for
+checking a live fixture and an ordinary TV recording.
+
 
 ## Quick Start
 

@@ -19,6 +19,8 @@ pub(crate) struct DispatcharrRecording {
 /// edit can re-pad from the programme's own times instead of stacking.
 pub(crate) const PADDING_KEY: &str = "remux_padding";
 
+pub(crate) const FIXTURE_KEY: &str = "remux_fixture_id";
+
 /// `custom_properties.remux_padding` for the given padding.
 pub(crate) fn padding_properties(pre_seconds: i32, post_seconds: i32) -> Value {
     serde_json::json!({ "pre_seconds": pre_seconds, "post_seconds": post_seconds })
@@ -61,6 +63,12 @@ impl DispatcharrRecordingStatus {
 }
 
 impl DispatcharrRecording {
+    pub(crate) fn fixture_id(&self) -> Option<&str> {
+        self.custom_properties
+            .get(FIXTURE_KEY)
+            .and_then(Value::as_str)
+    }
+
     pub(crate) fn status(&self) -> DispatcharrRecordingStatus {
         match self
             .custom_properties
